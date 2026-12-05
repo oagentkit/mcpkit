@@ -2,7 +2,93 @@
 
 > 本文件由 `matrix-tools/scripts/gen_changelogs.py` 从 git 历史生成，按 tag 切段、取每段内的 conventional commit 渲染。
 
-## [v0.15.1] — 2026-11-23
+## [v0.15.1] — 2026-12-05
+
+### 新增(conformance)：MCP 工具面 conformance 契约套件——ErrorKind 五分类与信封契约的合规验证（issue #173）
+
+评审 2.3-问题五「生态兼容性需要形成稳定契约」的机器化形态（方法论对标
+oekit/pkg/cache/cachetest：Contract 抽象 + Run 命名子测试矩阵，每子测试钉
+一条语义）：
+- ErrorKind 五类各自钉典型错误形态（stdlib 传输事实 / JSON-RPC 错误码 /
+  isError:true 业务失败），分类锚 wire 事实、不随服务端文案漂移（逆文案
+  变体把「字符串匹配判类」的历史反模式钉成判红）；
+- KindToolMissing / KindInvalidArgs 不重试口径字面钉住（一万次调用分类
+  恒定且 Retryable() 恒 false）；KindUnknown 保守不重试（mcpkit#144
+  isError:true 业务失败形态）；
+- 元数据信封契约：工具结果出口必带完整 CallToolResult JSON 信封，消费方
+  视角断言 content/structuredContent/_meta 不被剥掉；
+- iface.RawNamer / iface.OutputSchemer 零值/缺省的消费口径；
+- fake transport ×2：CompliantTransport（正对照全绿）+ ViolatingTransport
+  （负对照：按文案猜分类 + 剥信封），contract_test.go 钉「违规必判红」；
+- 与 guardx/toolfail 分类轴对照表（只对照不互相改判据）写进包文档。
+conformance 包只依赖标准库 + testing + iface（零 mcp-go），第三方实现方
+可独立 import 做合规验收；判定单源仍留在 mcp/mcp.ClassifyError。
+
+### 新增(api-lifecycle)：接入定级清单（2 包，判据同源 ADR-002）
+
+- api-lifecycle.yaml：mcp/iface 全部 Experimental、since v0.15.0
+  （iface 为评审点名的 MCP 协议中立接口面）
+- 包注释注入「// 生命周期: Experimental」标记（恰好一处/包；cmd/ 被守卫口径排除不登记）
+- 验证：matrix-tools verify_api_lifecycle --repo 红 0；go build/vet 全绿
+Refs oagentkit/matrix-tools#256
+
+- 构建：依赖地板对齐——pkg → v0.61.4
+- 构建：依赖地板对齐——pkg → v0.61.3
+- 构建：依赖地板对齐——pkg → v0.61.2
+
+* build: 解决 go.mod 地板冲突（rebase 时同 module 两行版本取高者）
+* build: 解决 go.sum 冲突（rebase 时同 module 两版本取高者）
+
+- 构建：依赖地板对齐——pkg v0.60.0 → v0.61.1
+
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/pkg v0.69.0
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oekit/pkg` | `v0.68.2` | `v0.69.0` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG 条目（版本段由下次发版的 `prewrite` 生成）。
+
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/concurrency v0.43.0
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oekit/concurrency` | `v0.40.0` | `v0.43.0` |
+| `github.com/oekit/pkg` | `v0.61.5` | `v0.68.2` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG 条目（版本段由下次发版的 `prewrite` 生成）。
+
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/concurrency v0.42.0
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oekit/concurrency` | `v0.40.0` | `v0.42.0` |
+| `github.com/oekit/pkg` | `v0.61.5` | `v0.65.0` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG 条目（版本段由下次发版的 `prewrite` 生成）。
+
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/pkg v0.61.5
+
+chore(deps): 依赖地板追到最新（github.com/oekit/pkg v0.61.5）。
+
 
 - 文档：依赖清单对齐 go.mod 实际（runtime 依赖边已随 procx 单源解除）
 
