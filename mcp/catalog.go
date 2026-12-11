@@ -225,6 +225,23 @@ type invokableTool struct {
 	outputSchema json.RawMessage
 	// textResult 语义见 Pool.TextResult。
 	textResult bool
+	// callTimeout 工具调用的单请求兜底预算（0 = 不设；stdio 由
+	// ServerConfig.CallTimeout 装配，HTTP 侧归传输层 RequestTimeout——
+	// oagentkit/mcpkit#186）。
+	callTimeout time.Duration
+}
+
+// callCtx 工具调用的兜底预算 ctx：stdio 挂死的 server（进程活着但不应答）
+// 会让 tools/call 永久阻塞——调用永不返回，且在途登记持续挂着 ⇒ 闲置回收
+// 永远跳过该连接（既不被回收也无任何可观测信号）。预算到期 ⇒ 调用返回错误、
+// 租约释放（end），连接可被回收。
+//
+// 预算 ≤ 0 = 不设（HTTP 路径：兜底归传输层 RequestTimeout）。
+func (m *invokableTool) callCtx(ctx context.Context) (context.Context, context.CancelFunc) {
+	if m.callTimeout <= 0 {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, m.callTimeout)
 }
 
 // callName 取调用 server 时用的原始工具名；未设置时回落暴露名
@@ -285,7 +302,10 @@ func (m *invokableTool) InvokableRun(ctx context.Context, args string, _ ...tool
 	if args == "" {
 		args = "{}"
 	}
-	result, err := m.cli.CallTool(ctx, mcp.CallToolRequest{
+	// 调用兜底预算（oagentkit/mcpkit#186）：stdio 挂死时调用永不返回。
+	cctx, cancel := m.callCtx(ctx)
+	defer cancel()
+	result, err := m.cli.CallTool(cctx, mcp.CallToolRequest{
 		Request: mcp.Request{Method: "tools/call"},
 		Params: mcp.CallToolParams{
 			// 线上用**原始**工具名：暴露名带 server 命名空间，那是给模型看的，

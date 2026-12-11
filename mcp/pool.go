@@ -70,8 +70,22 @@ type ServerConfig struct {
 	// WithHTTPTimeout 直接设 httpClient.Timeout、作用于该连接的每一次请求
 	// （含 tools/call）——此前误用连接级 Timeout（30s）会让任何长工具调用
 	// 在 HTTP 传输下永远失败（v0.10.29 审计修复）；工具调用的正常时长控制
-	// 归调用方 ctx，这里只是挂死兜底。stdio 不受影响。
+	// 归调用方 ctx，这里只是挂死兜底。stdio 不受本项影响（传输层无此机制）
+	// ——stdio 侧的工具调用兜底见 CallTimeout。
 	RequestTimeout time.Duration
+	// CallTimeout stdio 工具调用的单请求兜底预算（缺省 10 分钟；≤ 0 = 取缺省）。
+	//
+	// 为什么单独一个口（oagentkit/mcpkit#186）：HTTP 传输层已有每请求兜底
+	// （RequestTimeout——mcp-go 的 WithHTTPTimeout 作用于该连接的每次请求，
+	// 含 tools/call），而 **stdio 传输层没有**：挂死的 server（进程活着但不应答）
+	// 会让 tools/call 永久阻塞——宿主把工具挂进 ReAct 循环时通常给无 deadline
+	// 的 ctx ⇒ 该调用永不返回；且在途登记（inFlight）持续挂着 ⇒ 闲置回收
+	// （ReapIdle）永远跳过这条连接 ⇒ 连接既不被回收也无任何可观测信号。
+	// 池内「每请求兜底」纪律此前只修了一半（HTTP 侧 v0.10.29 审计修复）。
+	//
+	// 生效范围：**仅 stdio**（Command 非空）——HTTP 路径的兜底仍归
+	// RequestTimeout，本层不叠加（HTTP 路径行为不变）。
+	CallTimeout time.Duration
 	// ProbeTimeout 探活（PingServer）独立预算（默认 5s；租约面 lease.go——
 	// 探活是轻量协议 ping，不该吃连接级 30s 预算）。
 	ProbeTimeout time.Duration
@@ -563,9 +577,13 @@ func (p *Pool) assembleTools(cfg ServerConfig, spec ToolSpec, cli client.MCPClie
 		return nil, err
 	}
 	lease := p.leaseUse(cfg.Name)
+	callTimeout := cfg.stdioCallTimeout()
 	for _, t := range tools {
 		if it, ok := t.(*invokableTool); ok {
 			it.lease = lease
+			// 调用兜底预算（oagentkit/mcpkit#186）：与 lease 同点装配——初始
+			// 装配与自愈 redial 共用本函数，预算不漏迁移。
+			it.callTimeout = callTimeout
 		}
 	}
 	return tools, nil
@@ -944,8 +962,26 @@ func (c ServerConfig) timeoutOr(d time.Duration) time.Duration {
 // DefaultRequestTimeout HTTP 传输单请求兜底缺省。
 const DefaultRequestTimeout = 10 * time.Minute
 
+// DefaultCallTimeout stdio 工具调用兜底缺省（与 DefaultRequestTimeout 同值）。
+const DefaultCallTimeout = 10 * time.Minute
+
 func (c ServerConfig) requestTimeoutOr(d time.Duration) time.Duration {
 	return firstPositive(c.RequestTimeout, d)
+}
+
+// stdioCallTimeout 该 server 的工具调用兜底预算：
+//   - stdio（Command 非空）：CallTimeout（≤ 0 取缺省 DefaultCallTimeout）——
+//     「不设限」就是那个挂死形态（调用永不返回 + 连接因在途登记永不回收）；
+//   - HTTP：0（不设）——兜底归传输层的 RequestTimeout，本层不叠加
+//     （HTTP 路径行为不变）。
+func (c ServerConfig) stdioCallTimeout() time.Duration {
+	if len(c.Command) == 0 {
+		return 0
+	}
+	if c.CallTimeout > 0 {
+		return c.CallTimeout
+	}
+	return DefaultCallTimeout
 }
 
 // Close 关闭全部缓存连接并拒绝后续建连（幂等）；停止闲置回收协程。Close 后池不可复用。
