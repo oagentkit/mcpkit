@@ -64,7 +64,8 @@ func dialFidelity(t *testing.T, ts *httptest.Server) (*client.Client, transport.
 }
 
 // TestRawToolsListFidelity 保真对照（v0.12.5 核心）：raw 通道 anyOf 双 schema 原样
-// 存活；类型化通道同 server 同工具 outputSchema 有损（Type 空）——宁缺勿假的依据。
+// 存活；类型化通道是 JSON Schema 的有限投影（mcp-go v1.1.1 会静默丢 anyOf，
+// v1.10.0 起 ToolOutputSchema 已保留 anyOf——本测试钉住随依赖升级后的现状）。
 func TestRawToolsListFidelity(t *testing.T) {
 	ts := rawFidelityServer(t)
 	cli, tr := dialFidelity(t, ts)
@@ -87,8 +88,8 @@ func TestRawToolsListFidelity(t *testing.T) {
 		t.Errorf("注解派生异常: %+v", entries[0].hints)
 	}
 
-	// 类型化对照：同 server 的 outputSchema 经 mcp-go Tool 反序列化后 anyOf 静默
-	// 丢失（type 键还在、联合没了——回灌 marshal 无 anyOf 即有损实锤）。
+	// 类型化对照：mcp-go v1.10.0 的 ToolOutputSchema 已保留 anyOf（v1.1.1 时会
+	// 静默丢失）——回灌 marshal 仍应带 anyOf。
 	res, err := cli.ListTools(context.Background(), mcp.ListToolsRequest{})
 	if err != nil {
 		t.Fatal(err)
@@ -100,8 +101,8 @@ func TestRawToolsListFidelity(t *testing.T) {
 	if merr != nil {
 		t.Fatal(merr)
 	}
-	if strings.Contains(string(typedBack), "anyOf") {
-		t.Errorf("typed 通道应静默丢 anyOf，实得: %s", typedBack)
+	if !strings.Contains(string(typedBack), "anyOf") {
+		t.Errorf("typed 通道（mcp-go v1.10+）应保留 anyOf，实得: %s", typedBack)
 	}
 
 	// 目录条目 → invokableTool → 可选接口读取

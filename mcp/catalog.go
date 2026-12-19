@@ -70,7 +70,7 @@ func hintsOf(t mcp.Tool) ToolHints {
 }
 
 // toolEntry 目录条目：原始工具定义 + 归一注解 + schema 原文（raw 通道时有值；
-// rawInput 优先于 tool.InputSchema——类型化反序列化对 anyOf 入参同样有损）。
+// rawInput 优先于 tool.InputSchema——原始通道保 wire 原文，类型化只是有限投影）。
 type toolEntry struct {
 	tool         mcp.Tool
 	rawInput     json.RawMessage
@@ -80,7 +80,7 @@ type toolEntry struct {
 
 // listTools 线上列举一页（与 eino-ext 同不翻页——工具目录场景页大小足够）。
 // tr 非 nil（生产建连登记的 transport 句柄）走原始通道，schema 双无损；nil（测试
-// 注入 client 等）回落类型化通道，outputSchema 置空——类型化反序列化对 anyOf 有损，
+// 注入 client 等）回落类型化通道，outputSchema 置空——类型化只是有限投影，
 // 宁缺勿假（消费方按「未声明」处理）。
 func listTools(ctx context.Context, cli client.MCPClient, tr transport.Interface, protoVersion string, timeout time.Duration) ([]toolEntry, error) {
 	cctx, cancel := context.WithTimeout(ctx, timeout)

@@ -1,6 +1,7 @@
-// 有线 schema 保真通道（v0.12.5）：mcp-go 类型化 Tool 反序列化丢 anyOf——
-// ToolArgumentsSchema 仅 $defs/type/properties/required/additionalProperties 五类键，
-// outputSchema 的 anyOf/oneOf 联合声明经类型化 tools/list 即残废（inputSchema 同理）。
+// 有线 schema 保真通道（v0.12.5）：mcp-go 类型化 Tool 只是 JSON Schema 的有限投影
+// （v1.1.1 时 ToolArgumentsSchema 仅五类键，outputSchema 的 anyOf/oneOf 联合声明经
+// 类型化 tools/list 即残废；v1.10.0 起 ToolOutputSchema 已保留 anyOf，但类型化仍然
+// 不等于 wire 原文）。
 // 建连路径本就自建 transport（dialStdio/dialHTTP），句柄入 connState 后 tools/list
 // 走原始 JSON-RPC 自解析，双 schema 无损；transport 未登记（测试注入 InProcess
 // client 等）自动回落类型化通道，outputSchema 置空——宁缺勿假。
