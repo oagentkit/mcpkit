@@ -2,6 +2,355 @@
 
 > 本文件由 `matrix-tools/scripts/gen_changelogs.py` 从 git 历史生成，按 tag 切段、取每段内的 conventional commit 渲染。
 
+## [v0.16.2] — 2026-12-20
+
+### 新增(mcp)：渐进披露模型面门禁契约——DisclosureGate 三态判定 + Guidance（#64）
+
+根因：渐进披露此前只有 server 面（Catalog：哪些工具**存在**），缺模型面
+契约——「工具存在但未披露」（激活后重试必成）与「工具不存在」（该换工具）
+需要不同的失败语义；消费方（agent-harness tooldisclose/gate.go）只能把三态
+门禁 + 模型面 Guidance 文案手搓在各自仓里，拼法散落必然漂移（其注释自证：
+「与其让每个宿主各写一份文案」）。
+修法（新契约面 disclose.go，godoc 把三态语义写死）：
+- DisclosureState 三态：Allowed 放行 / RetryableDenied 目录内未披露（拒但
+  顺手激活，重试必成，模型应原样重试）/ TerminalDenied 目录外（不可重试，
+  模型应换工具）——机器可辨，处置层按 State 分流，勿解析文案。
+- DisclosureGate：Catalog（server 面）+ loaded（已披露集）+ 可选激活器
+  （WithDisclosureActivator：拒时顺手激活，成功即入已披露集，同名下一次
+  判定放行——「重试必成」由此兑现；失败上抛 Err，目录事实不变）。
+- DisclosureGuidance：库内置模型面文案模板（点名工具/重试或换工具的下一步
+  指示），宿主可覆写（WithDisclosureGuidance，零值字段回落内置）。
+- 选项命名 XxxOption 纪律；并发安全（激活入集在锁内，并发 Check 恰激活一次）。
+与 server 面的分工沿消费仓自述：Catalog=存在面，Gate=可给面。
+
+### 新增(mcp)：Pool 生命周期 API——CloseServer 按 server 断连 + Drain 停机收口（#63）
+
+根因：Pool 此前只有全量 Close 与闲置回收（ReapIdle/StartIdleReaper），缺
+Close/Drain 生命周期面——治理热换装（包声明/池/配置热替换）时旧 MCP 连接
+无断连路径，只能漏着等闲置回收；回收时机依赖对端空闲行为，不受本方控制，
+server 侧连接/租约资源在热治理路径上确定性泄漏（bianque run.go 注释实证：
+「旧池不 Close……闲置回收兜底」属无奈对齐，非契约）。
+修法：
+- CloseServer(name)：按 server 确定性断连（detach+Close 连带目录失效，幂等，
+  下次调用透明重建）；与 ReapIdle 分工——池自主决策经 OnError 观测，调用方
+  显式发起不发观测噪音；在途调用不等待（自愈层兜底），要等在飞收尾走 Drain。
+- Drain(timeout)：停机收口三步语义写死——立即拒新取连（closed 置位，新装配/
+  自愈 redial fail-fast）→ 等全部在途调用（leaseUse 登记）归零（上限 timeout，
+  超时硬断；<=0 不等待）→ 断全部连接（Close 同构收口：teardown 单源复用）。
+- 热替换语义文档化在 Pool godoc：换装旧池时仍持有其工具引用走 Drain，否则
+  Close；闲置回收只是兜底，不是热换装的处置契约。
+- llm 装饰链同病（issue 提及）不在本仓范围，留待对应仓评估。
+测试：断连幂等/目录连带失效/透明重建（真实 HTTP server）+ Drain 三步时序
+（门控在飞调用：拒新立即生效、在飞收尾前不返回、收尾后断连）+ 超时硬断 +
+幂等交叉。
+
+### 修复(mcp)：PingServer legacy 分支探活补齐目录指纹比对，对齐 modern 口径（#100）
+
+legacy（≤2025-11-25）代际连接的探活此前只 ping 不比对 catalog 指纹：探活
+成功即 touch 续命，探活周期 < maxIdle（或未起闲置回收）时连接永不回收、
+catalogFor 缓存优先，server 工具面/schema 变化整个连接生命周期不可见——
+正是 modern 分支注释里记载、#53 修复过的失败模式，只是没覆盖 legacy 代际。
+修法（对齐主流路径，非退役——modern/legacy 按建连协商分流、无切换开关，
+legacy 代际仍是受支持的连接类别）：
+- legacy 分支 ping 证活后补一发 tools/list，走 refreshCatalogIfChanged
+  同口径比对指纹，变化即失效缓存（下次 catalogFor 重列全量转换）；
+- 列举失败随探活失败同路径处理：本地取消豁免保留连接，其余摘除、
+  下次调用透明重建——与现代分支「列举失败即摘除」语义一致；
+- PingServer godoc 声明两代际指纹比对对称不变量（此前不对称未声明）。
+测试（先红后绿）：
+- TestLegacyProbeRefreshesCatalogOnFingerprintChange：issue 探针复现——
+  注入 legacy 连接 + server 增工具 b，三次连续探活首次即失效缓存，
+  下次 Tools 重列可见 2 工具；
+- TestLegacyProbeListFailureEvicts：锚定 ping 过但列举失败仍摘除连接。
+Closes oagentkit/mcpkit#100
+
+### 修复(mcp)：selfHeal 入口单次快照 inner，并发自愈不再误杀健康连接（#99）
+
+InvokableRun 对 inner 双取：:132 调用取 currentInner() 一次、:136 redial 基准
+经 currentClient() 重取一次。两取之间跨并发换代窗口（G1 完成 evict→建连→
+swapInner C1→C2）时，G2 的 :136 解析到新健康连接 C2 并作为 dead 传入
+selfHealRedial——cached == dead 命中 ⇒ 在用健康连接被逐出，G1 重试吃到伪
+运输层失败。与 #88 注释自述矛盾：基准必须是「刚在本工具上失败的那条连接」，
+双取让基准漂移到下一条。
+- InvokableRun 入口 inner := t.currentInner() 单次快照，调用与 dead 基准
+  （clientOf(inner)）同源同代；G2 场景变为 dead=C1(快照代) ≠ cached=C2 ⇒
+  跳过 evict ⇒ p.client 快路径命中健康连接重试
+- currentClient 保留为 currentInner()+clientOf 的组合（语义不变），新增
+  clientOf(inner) 参数化解析供快照路径使用
+- 修正 redial 字段注释：不固化装配代（#88）也不得 redial 时刻重解析（#99）
+- 新增 selfheal_race_test.go：
+  - TestSelfHealDeadBasisIsCallGeneration 单元级——G2 停在 C1 代调用里、G1
+    完成换代后放行，断言 dead 基准 = 快照代 C1 而非健康 C2（旧实现漂移实证）
+  - TestSelfHealConcurrentHealNoHealthyEvict 端到端——真 Pool + 真
+    selfHealRedial 闭包 + 建连单飞，G2 门控停在死连接 CallTool 里、G1 整轮
+    自愈后放行：断言健康 gen1 关闭数 = 0、dials = 2（旧实现误杀 gen1、
+    dials = 3）；反证锚点：真死连接 gen0 仍被正常摘除
+
+### 修复(selfheal)：redial 死连接比对改为 redial 时刻解析当前装配代，两连断后可恢复（#88）
+
+- facaf43
+
+### 修复(disclose)：激活器 panic 转 Err 走 inflight 清理，等待者不再永阻塞（#89）
+
+- c8d37ec
+
+### 修复(errclass)：UnmarshalJSON 空串显式归 KindUnknown，兑现手写配置留空的宽容契约（#90）
+
+- 7b83a86
+
+### 修复(mcp)：DisclosureGuidance 无动词模板原样输出 + 激活器移出门禁锁（#76 #75）
+
+mcpkit#76 宿主自定义文案模板无 %s 动词时 fmt.Sprintf 追加
+%!(EXTRA string=…) 伪影直接进模型面拒绝文本（配置期零信号）。
+渲染改手工扫描顺序替换：第 1 个 %s/%q 吃工具名、后续吃 server 名
+（缺省 Terminal 双占位同约定），%% 折叠字面 %，无动词原样输出，
+任何模板形态不再经过 fmt。多占位（此前漏 %!s(MISSING)）一并修复。
+mcpkit#75 DisclosureGate.Check 全程持 g.mu 调用宿主激活器：慢激活把
+Check/Loaded/Catalog 拖成热路径全局串行段；sync.Mutex 不可重入，
+激活器回查门禁（如 reload 读 Loaded() 观测）确定性自死锁。改为单飞
+形态：三态判定与 inflight 注册同一临界区（拆两段会让迟到者漏看刚
+入集的 loaded 又看不到进行中的激活而重复激活），激活器在锁外执行，
+同名并发激活经 done 通道收敛（等激活不等锁）；失败代不留痕迹，下一
+次 Check 起新代重试。WithDisclosureActivator 补写锁契约（可回查门禁；
+禁对正在激活的同一工具递归 Check）。
+
+### 修复(test)：errcheck——脚本化 helper 的 Fprintf 返回值显式忽略
+
+- 3dae2c5
+
+### 修复(mcp)：探活指纹单源——raw 目录回填 InputSchema，同工具面不再误清缓存（#66）
+
+根因（#53 修复自身引入的回归，v0.11.0 带病发版）：raw 通道目录条目的
+tool.InputSchema 恒零值（schema 只存 rawInput），而探活指纹 probeFingerprint
+按 json.Marshal(t.InputSchema) 摘要——零值序列化（type:""）与 typed 通道
+（PingServer 探活的 ListTools）反序列化的真实 schema（type:"object"+properties）
+永不相等。凡走 raw 通道建连的现代协议 server，每次探活成功都误判「工具面
+变了」→ refreshCatalogIfChanged 清 catalog → 下次 catalogFor 线上全量重列：
+探活周期驱动的 tools/list 风暴，「连接时一次列举」核心不变量被打破，且每轮
+重列都是 #65 修掉的 raw/typed 并发窗口。
+修法：指纹单源化——parseRawToolsList 以 typed Unmarshal 尽力回填
+tool.InputSchema（同一份 wire JSON 双通道各自 Unmarshal 进同一结构，序列化
+指纹必相等；失败置零值与类型化通道同败同形）。rawInput 仍保留原文（anyOf
+联合声明的无损面不受影响），指纹只锚类型化可见面——探活侧也只见该面，同
+口径即相等。「探活」保持不是「重新拉目录」：比对基准仍是会话内已见目录。
+回归测试（探针同款）：带属性化 schema 的 server 上，raw 目录与 typed
+ListTools 的指纹必相等；同工具面 refreshCatalogIfChanged 不清缓存、工具面
+真变（增属性）仍清（#53 原语义保持）。回归态（去掉回填）实测必红。
+
+### 修复(mcp)：request-ID 单源分配——sharedIDTransport 包装共享 transport（#65）
+
+根因：raw 目录通道（fetchRawToolsList）与 mcp-go 类型化 client 写向同一条
+transport，但两套互不知晓的计数器（raw 用包级全局 rawReqID、typed 用
+per-client，都从 1 起步的稠密小整数）必然重号。stdio transport 按
+request.ID 键路由响应：同号在途注册静默覆盖（后写胜）、无匹配应答静默丢弃
+——三种后果全落在 agent 循环：typed 调用挂死到 ctx 超时；raw 列举收到串台
+的 tools/call 结果解析出 0 条目 + nil error，空目录被写进缓存（grantsAll 场景
+该 server 全部工具静默消失）；tools/call 收到串台的 tools/list 结果（LLM 拿到
+空信封当工具输出）。
+修法：建连单点（dialStdio/dialHTTP）把 transport 包进 sharedIDTransport——
+该连接上所有出站请求的 wire ID 都从同一个原子计数器取号（类型化 client 的
+per-client 计数器在包装器上被改写不再上 wire），请求侧改号、响应侧还原调用
+方原始 ID（SendRequest 同步返回，对调用方无感）。可选能力面全部转发：
+BidirectionalInterface（elicitation 带外通道）/HTTPConnection（协商版本头）/
+RequiresLegacyProtocol（StreamableHTTP 监听模式的 legacy 判定），包装不改变
+client 的协商与带外行为。fetchRawToolsList 的 ID 改占位 0（由包装器改号），
+rawReqID 全局计数器退役。
+回归测试两层：单元面（32 路并发**同号**调用方 ID → wire ID 互异 + 响应 ID
+还原 + 可选接口转发断言，假 transport 把同号在途显式报错）；端到端（脚本化
+stdio 子进程延迟应答制造双请求同时在途窗口，raw tools/list 与 typed tools/call
+并发 10 轮，结果面双向防串台——回归态实测必红：不包装时首轮即挂死）。
+
+### 修复(mcp)：自愈成功后回写 selfHealTool.inner——此后调用不再先撞死连接（#62）
+
+根因：selfHealTool.InvokableRun 自愈成功后直接返回 fresh.InvokableRun 的
+结果，从不替换 t.inner——注释称「redial 换 inner 后 schema 随新工具走」但
+实现是空的。此后每次调用都先付一次注定失败的 t.inner.InvokableRun（死连接）
+→ 再 redial → 再重试；长会话里同一工具被反复调用时，失败调用与目录装配
+按调用次数线性放大。
+修法：重试成功后在新增的互斥锁下 t.inner = fresh（重试失败的新工具不回写
+——下次调用仍从旧 inner 触发自愈，不进半换装状态）；Info/RawToolName/
+OutputSchema 的 inner 读取同入锁（同一工具对象可被多 goroutine 并发调用）。
+回归测试断言：首调自愈成功后死工具调用计数与 redial 计数冻结，后续调用
+直达新工具。
+
+### 修复(mcp)：catalogFor 竞态收尾——detach 清 tr/protoVersion + -race 回归测试（#61）
+
+根因：catalogFor 对 st.tr/st.protoVersion 的无锁读（v0.10.0 形态：临界区外
+读）与 registerConn 的 st.mu 内写构成数据竞争。该读写本身已在 #55（mcpkit#43）
+移入临界区快照修复，但两处收尾缺口遗留：
+- detachLocked（evict/ReapIdle/Close 三处同构的摘除单源）不清 tr/protoVersion
+  ——句柄与连接不同生命周期：evict 后、重新 registerConn 前的窗口里
+  catalogFor 会快照到已死 transport（必然失败的列举 + 多一轮 evict 抖动）。
+  现随连接一并清空，tr 与 cli 同生共死。
+- 缺 -race 回归测试：补 TestCatalogForTransportSnapshotRace——G1 反复装配
+  （缓存未命中→快照 tr 走 raw 通道），G2 反复摘连接（触发重 dial→
+  registerConn 写同字段），把读移出临界区的回归态在 -race 下必红
+  （已实测验证：临时还原 v0.10.0 形态，race detector 立即命中）。
+
+### 重构(selfheal)：删 currentClient 死方法——#99 参数化后无调用方（lint unused 红）
+
+- 964ac68
+
+- 构建：依赖地板对齐——pkg → v0.61.4
+- 构建：依赖地板对齐——pkg → v0.61.3
+- 构建：解决 go.sum 冲突（rebase 时同 module 两版本取高者）
+- 构建：解决 go.mod 地板冲突（rebase 时同 module 两行版本取高者）
+- 构建：依赖地板对齐——pkg → v0.61.2
+- 构建：依赖地板对齐——pkg v0.60.0 → v0.61.1
+
+- 杂务(deps)：mcp-go 升至 v1.10.0，其余依赖全部追到最新
+
+- mcp-go v1.1.1 → v1.10.0（上游 v2.0.0 是 2026-10-14 的模块迁移提交，两小时后被
+  e1bd0abd revert 且远端 tag 已删除，官方最新正式版是 v1.10.0）
+- eino v0.9.21 → v0.9.24，indirect 依赖（sonic/gopkg/base64x/jsonparser/easyjson/
+  jsonschema-go/jsonschema/v6/logrus/cast/toml/json/arch/exp/sys/text/time/isatty 等）
+  全部追到最新
+- mcp-go v1.10 的类型化 ToolOutputSchema 已保留 anyOf（v1.1.1 会静默丢失）：
+  更新 rawlist 保真对照测试断言与相关注释，raw 通道契约不变
+- 验证：gofmt、go vet、go mod tidy -diff、go test -race -count=1 ./... 全绿
+
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/pkg v0.84.0
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oekit/pkg` | `v0.83.0` | `v0.84.0` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG **条目**（版本段由发版的 `prewrite` 生成；本仓已有待发版段时，同 PR 会把它重刷到含本次提交——见 PR 正文「待发版段」一节）。
+无站点生成物（该仓不需要）
+
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/concurrency v0.51.0
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oekit/concurrency` | `v0.49.0` | `v0.51.0` |
+| `github.com/oekit/pkg` | `v0.79.0` | `v0.83.0` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG **条目**（版本段由发版的 `prewrite` 生成；本仓已有待发版段时，同 PR 会把它重刷到含本次提交——见 PR 正文「待发版段」一节）。
+无站点生成物（该仓不需要）
+
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/concurrency v0.51.0
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oekit/concurrency` | `v0.48.0` | `v0.51.0` |
+| `github.com/oekit/pkg` | `v0.79.0` | `v0.82.0` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG **条目**（版本段由发版的 `prewrite` 生成；本仓已有待发版段时，同 PR 会把它重刷到含本次提交——见 PR 正文「待发版段」一节）。
+无站点生成物（该仓不需要）
+
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/pkg v0.46.0
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oekit/pkg` | `v0.45.0` | `v0.46.0` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG 条目（版本段由下次发版的 `prewrite` 生成）。
+
+- 杂务(modernize)：sort.* → slices.*/min-max 内建——吃 Go 1.21+ 标准库，零行为变化
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/concurrency v0.31.2
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oekit/concurrency` | `v0.31.1` | `v0.31.2` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG 条目（版本段由下次发版的 `prewrite` 生成）。
+
+- 杂务(deps)：依赖地板追到最新——github.com/oagentkit/runtime v0.12.5
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oagentkit/runtime` | `v0.12.4` | `v0.12.5` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG 条目（版本段由下次发版的 `prewrite` 生成）。
+
+- 杂务(deps)：依赖地板追到最新——基座 v0.38.0/v0.29.0/v0.8.11 + 矩阵 tier0 新 tag（按本仓依赖取齐）
+
+发版时刻地板时效门禁要求追平。
+兼容性实测：go build / go vet / go test -race -count=1 ./... 全绿，go mod tidy -diff 无漂移。
+
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/concurrency v0.28.4
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oekit/concurrency` | `v0.28.3` | `v0.28.4` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG 条目（版本段由下次发版的 `prewrite` 生成）。
+
+- 杂务(build)：补统一 Makefile——本地 ci 门禁与共享 CI 同口径（agentkit#138）
+- 杂务(deps)：依赖地板追到最新——github.com/oagentkit/runtime v0.12.0
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oagentkit/runtime` | `v0.11.0` | `v0.12.0` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG 条目（版本段由下次发版的 `prewrite` 生成）。
+
+- 杂务(deps)：依赖地板追到最新——github.com/oagentkit/runtime v0.11.0
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oagentkit/runtime` | `v0.8.0` | `v0.11.0` |
+| `github.com/oekit/concurrency` | `v0.25.1` | `v0.27.0` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG 条目（版本段由下次发版的 `prewrite` 生成）。
+
+
+- 格式：gofmt selfheal_race_test.go——lint 门禁红
+
 ## [v0.16.1] — 2026-12-12
 
 - 杂务(deps)：依赖地板追到最新——github.com/oekit/concurrency v0.49.0
