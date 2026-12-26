@@ -302,6 +302,18 @@ func (m *invokableTool) InvokableRun(ctx context.Context, args string, _ ...tool
 	if args == "" {
 		args = "{}"
 	}
+	// 本地入参校验（oagentkit/mcpkit#213）：非法 JSON 在客户端即可确诊为参数错
+	// （KindInvalidArgs「改调用方」），请求不出进程；此前交给 mcp-go marshal
+	// 失败后被归 KindUnknown，且文案只提 json.Marshal 不提入参。
+	if !json.Valid([]byte(args)) {
+		var raw json.RawMessage
+		uerr := json.Unmarshal([]byte(args), &raw)
+		return "", &ClassifiedError{
+			Kind: KindInvalidArgs,
+			Err: fmt.Errorf("mcp: 工具 %s 的 args 入参不是合法 JSON（调用方传参错误，长度 %d 字节）: %w",
+				m.callName(), len(args), uerr),
+		}
+	}
 	// 调用兜底预算（oagentkit/mcpkit#186）：stdio 挂死时调用永不返回。
 	cctx, cancel := m.callCtx(ctx)
 	defer cancel()
