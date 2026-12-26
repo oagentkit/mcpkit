@@ -166,8 +166,11 @@ type Pool struct {
 	// dialGroup 同 server 并发建连收敛：N 路并发只拨一条（stdio 场景避免
 	// 子进程惊群），其余复用 first 成果。
 	dialGroup singleflight.Flight[client.MCPClient]
-	// errMu 串行化 OnError（Tools 跨 server 并行后回调不得被并发调用）。
-	errMu sync.Mutex
+	// cbMu 保护宿主回调队列与 drainer 角色（不罩回调执行本身）：回调在池锁外
+	// 串行执行，重入/并发触发先入队由当前 drainer 排空（oagentkit/mcpkit#212）。
+	cbMu       sync.Mutex
+	cbDraining bool
+	cbQueue    []func()
 	// reaping 闲置回收循环在跑标志（StartIdleReaper 置位防重复启动；Close
 	// 复位）。循环本体挂 baseCtx——Close 收口 baseCtx 即停轮，无须独立信号。
 	reaping bool
@@ -183,6 +186,11 @@ type Pool struct {
 	// 调用透明重建，ReapIdle doc），不经本回调（oagentkit/mcpkit#149：此前
 	// 借道 OnError，按失败率消费的宿主错误面被设计内事件灌满）；回收观测走
 	// OnReap。
+	//
+	// 并发/重入契约（oagentkit/mcpkit#212）：回调在池锁**外**串行执行——回调
+	// 内可安全回查池 API（如 Tools/ReapIdle），不会自死锁（对齐 #75
+	// DisclosureGate 锁外激活器处置）；回调内/并发触发的通知先入队，由当前
+	// drainer 在当前回调结束后依次排空，宿主无需自行同步。
 	OnError func(server string, err error)
 	// RequestMeta 每笔工具调用 _meta 注入来源（nil 安全；批次五十六 B，对标 ZCode
 	// request-context）。metaFn 在调用方 ctx 上取值，池不感知业务键；经 metaClient
@@ -196,14 +204,14 @@ type Pool struct {
 	// OnWarn 装配期软告警回调（nil 安全；oagentkit/mcpkit#47）：ToolSpec 既无
 	// Allow 也无 AllowAll 时该 server 零工具授予（deny by default）——存量配置
 	// 升级后静默「能对话但无工具可调」。告警点名 server 与后果；与 OnError
-	// 同一串行化纪律。
+	// 同一边界：池锁外串行、可回查池 API（oagentkit/mcpkit#212）。
 	OnWarn func(server, msg string)
 	// OnReap 闲置回收回调（nil 安全；oagentkit/mcpkit#149）：ReapIdle/
 	// StartIdleReaper 回收闲置连接时发射（idle = 触发回收的闲置阈值）。
 	// 回收是**设计内行为**（下次调用透明重建，非失败），与 OnError（真失败）
 	// 分通道——按失败率消费 OnError 的宿主不再被回收事件灌满错误面；想观测
 	// 回收节奏（调 maxIdle/interval）的宿主用本通道。与 OnError/OnWarn 同一
-	// errMu 串行化纪律。
+	// 边界：池锁外串行、可回查池 API（oagentkit/mcpkit#212）。
 	OnReap func(server string, idle time.Duration)
 	// TextResult 工具调用结果剥壳（oagentkit/mcpkit#39）：true 时 InvokableRun
 	// 返回剥壳后的**文本内容**（UnwrapMCPText：content[].text 优先，回落
@@ -612,35 +620,76 @@ func (p *Pool) wrapSelfHeal(ctx context.Context, cfg ServerConfig, spec ToolSpec
 	return out
 }
 
-// notifyWarn 串行化 OnWarn（与 OnError 同一并发纪律）。
+// emitCallback 串行执行宿主回调（oagentkit/mcpkit#212）。
+//
+// 此前 notify* 在 errMu 持锁下调回调且 sync.Mutex 不可重入：回调内回查池 API
+// （Tools/expandServerEnv 等再次走到 notify*）确定性自死锁。现在回调一律在池
+// 锁外执行；当前已有 drainer 时（回调重入或并发触发）通知先入队并返回，由
+// drainer 在当前回调结束后依次排空——重入不等待自身、并发调用仍严格串行。
+func (p *Pool) emitCallback(fn func()) {
+	p.cbMu.Lock()
+	p.cbQueue = append(p.cbQueue, fn)
+	if p.cbDraining {
+		p.cbMu.Unlock()
+		return
+	}
+	p.cbDraining = true
+	p.cbMu.Unlock()
+	p.drainCallbacks()
+}
+
+// drainCallbacks 依次排空回调队列；panic 时复位 drainer 角色后再上抛，
+// 避免队列永久滞留。
+func (p *Pool) drainCallbacks() {
+	defer func() {
+		if r := recover(); r != nil {
+			p.cbMu.Lock()
+			p.cbDraining = false
+			p.cbMu.Unlock()
+			panic(r)
+		}
+	}()
+	for {
+		p.cbMu.Lock()
+		if len(p.cbQueue) == 0 {
+			p.cbQueue = nil
+			p.cbDraining = false
+			p.cbMu.Unlock()
+			return
+		}
+		fn := p.cbQueue[0]
+		p.cbQueue = p.cbQueue[1:]
+		p.cbMu.Unlock()
+		fn()
+	}
+}
+
+// notifyWarn 发射 OnWarn（锁契约见 emitCallback / OnWarn doc）。
 func (p *Pool) notifyWarn(server, msg string) {
-	if p.OnWarn == nil {
+	cb := p.OnWarn
+	if cb == nil {
 		return
 	}
-	p.errMu.Lock()
-	defer p.errMu.Unlock()
-	p.OnWarn(server, msg)
+	p.emitCallback(func() { cb(server, msg) })
 }
 
-// notifyError 串行化 OnError（Tools 跨 server 并行后回调不得被并发调用）。
+// notifyError 发射 OnError（锁契约见 emitCallback / OnError doc）。
 func (p *Pool) notifyError(server string, err error) {
-	if p.OnError == nil {
+	cb := p.OnError
+	if cb == nil {
 		return
 	}
-	p.errMu.Lock()
-	defer p.errMu.Unlock()
-	p.OnError(server, err)
+	p.emitCallback(func() { cb(server, err) })
 }
 
-// notifyReap 串行化 OnReap（与 OnError/OnWarn 同一 errMu 并发纪律）。
+// notifyReap 发射 OnReap（锁契约见 emitCallback / OnReap doc）。
 // 闲置回收经本通道发射（oagentkit/mcpkit#149）：设计内行为不污染错误面。
 func (p *Pool) notifyReap(server string, idle time.Duration) {
-	if p.OnReap == nil {
+	cb := p.OnReap
+	if cb == nil {
 		return
 	}
-	p.errMu.Lock()
-	defer p.errMu.Unlock()
-	p.OnReap(server, idle)
+	p.emitCallback(func() { cb(server, idle) })
 }
 
 // client 获取（lazy 建连 + 缓存）。失败时不缓存——下次调用重试。

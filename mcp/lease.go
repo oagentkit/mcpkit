@@ -205,9 +205,9 @@ func (p *Pool) ReapIdle(maxIdle time.Duration) int {
 	}
 	for _, v := range closing {
 		_ = v.cli.Close()
-		// 经 notifyReap 串行化：ReapIdle 与 Tools（跨 server 并行）并发直调
-		// 用户回调是数据竞争——errMu 契约见 pool.go（第六轮审计 C 级）。
 		// 走 OnReap 不走 OnError（oagentkit/mcpkit#149）：回收是设计内行为。
+		// 回调在池锁外串行执行（oagentkit/mcpkit#212），可安全回查池 API
+		//（契约见 pool.go OnReap doc）。
 		p.notifyReap(v.name, maxIdle)
 	}
 	return len(closing)
