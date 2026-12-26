@@ -63,8 +63,13 @@ func ClassifyError(err error) ErrorKind {
 		return KindProtocol
 	}
 	// 网络 / 进程层（stdlib 判据单源在 iface.ClassifyStdlibKind；本包只补
-	// mcp-go 类型化断连 transport.ErrTransportClosed 一项）
-	if isUnreachable(err) || errors.Is(err, transport.ErrTransportClosed) {
+	// mcp-go 类型化断连：transport.ErrTransportClosed 与
+	// transport.ErrSessionTerminated——后者是 streamable HTTP 会话失效
+	// （server 重启后 404），连接已不可用须归 unreachable 才有重试面，
+	// oagentkit/mcpkit#209）
+	if isUnreachable(err) ||
+		errors.Is(err, transport.ErrTransportClosed) ||
+		errors.Is(err, transport.ErrSessionTerminated) {
 		return KindUnreachable
 	}
 	return KindUnknown
