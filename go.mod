@@ -8,8 +8,8 @@ require (
 	github.com/cloudwego/eino v0.9.24
 	github.com/eino-contrib/jsonschema v1.0.3
 	github.com/mark3labs/mcp-go v1.10.0
-	github.com/oekit/concurrency v0.55.1
-	github.com/oekit/pkg v0.91.0
+	github.com/oekit/concurrency v0.55.2
+	github.com/oekit/pkg v0.92.0
 )
 
 require (
