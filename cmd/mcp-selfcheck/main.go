@@ -85,7 +85,7 @@ flags:
 		url     = fs.String("url", "", "server URL（HTTP / streamable http 传输）")
 		command = fs.String("command", "", "server 可执行文件（stdio 传输，逗号分隔参数）")
 		server  = fs.String("server", "default", "server 逻辑名")
-		timeout = fs.Duration("timeout", 10*time.Second, "整轮自检超时预算")
+		timeout = fs.Duration("timeout", 10*time.Second, "整轮自检超时预算（<=0 取默认 10s，与库层 SelfcheckOptions.Timeout 同口径）")
 		asJSON  = fs.Bool("json", false, "以 JSON 输出")
 		probe   = fs.Bool("probe-tools", false, "逐工具实调探测（有副作用）")
 		doInit  = fs.Bool("init", true, "自检前先发 initialize 握手")
@@ -102,7 +102,14 @@ flags:
 		return 3
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), (*timeout)*2)
+	// 0/负值与库层口径一致回落默认预算（oagentkit/mcpkit#210）：此前直接
+	// WithTimeout(ctx, timeout*2) ⇒ --timeout 0 构造即过期，健康 server 被
+	// 误报成 down（exit 2）。
+	timeoutBudget := *timeout
+	if timeoutBudget <= 0 {
+		timeoutBudget = mcp.DefaultSelfcheckTimeout
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeoutBudget*2)
 	defer cancel()
 
 	var (
@@ -126,7 +133,7 @@ flags:
 	// 的语义，恒冷启实拉）；TTL 语义留给库用法/常驻巡检（SelfcheckOptions.TTL）。
 	opts := mcp.SelfcheckOptions{
 		Server:     *server,
-		Timeout:    *timeout,
+		Timeout:    timeoutBudget,
 		ProbeTools: *probe,
 		Initialize: *doInit,
 	}
