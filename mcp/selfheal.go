@@ -29,9 +29,11 @@ import (
 // 业务类错误（MCP isError:true 已被 errorAsObservation 转观察）不在此列。
 //
 // 判定面层次（oagentkit/mcpkit#50）：结构化优先——mcp-go 的
-// transport.ErrTransportClosed 走 errors.Is；文本 marker 是兜底（mcp-go 多数
-// 断连路径仍只有文案）。⚠️ 已知边界：非英文环境/自定义措辞/驱动特有用语的
-// 断连判不出来 = 不自愈——上游暴露更多结构化错误前，这是文案兜底的天花板。
+// transport.ErrTransportClosed 与 transport.ErrSessionTerminated（streamable
+// HTTP 会话失效，如 server 重启后 404，oagentkit/mcpkit#209）走 errors.Is；
+// 文本 marker 是兜底（mcp-go 多数断连路径仍只有文案）。⚠️ 已知边界：非英文
+// 环境/自定义措辞/驱动特有用语的断连判不出来 = 不自愈——上游暴露更多结构化
+// 错误前，这是文案兜底的天花板。
 func isTransportDead(err error) bool {
 	if err == nil {
 		return false
@@ -39,7 +41,9 @@ func isTransportDead(err error) bool {
 	if _, ok := asToolResultError(err); ok {
 		return false // 业务失败（isError:true）不可自愈
 	}
-	if errors.Is(err, io.EOF) || errors.Is(err, os.ErrClosed) || errors.Is(err, transport.ErrTransportClosed) {
+	if errors.Is(err, io.EOF) || errors.Is(err, os.ErrClosed) ||
+		errors.Is(err, transport.ErrTransportClosed) ||
+		errors.Is(err, transport.ErrSessionTerminated) {
 		return true
 	}
 	msg := strings.ToLower(err.Error())

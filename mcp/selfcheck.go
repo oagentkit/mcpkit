@@ -181,14 +181,15 @@ func (s *Selfchecker) Check(ctx context.Context, cli client.MCPClient, opts Self
 	// 会让 TTL 内第二个调用方（不同 Expected/ProbeTools/ProbeArgs）拿到
 	// 第一家的结论还带 Cached=true 背书。
 	if opts.TTL > 0 {
-		key := selfcheckCacheKey(opts)
-		s.mu.Lock()
-		e, ok := s.cache[key]
-		s.mu.Unlock()
-		if ok && now().Before(e.expire) {
-			r := e.result
-			r.Cached = true
-			return r
+		if key, ok := selfcheckCacheKey(opts); ok {
+			s.mu.Lock()
+			e, hit := s.cache[key]
+			s.mu.Unlock()
+			if hit && now().Before(e.expire) {
+				r := e.result
+				r.Cached = true
+				return r
+			}
 		}
 	}
 
@@ -197,10 +198,9 @@ func (s *Selfchecker) Check(ctx context.Context, cli client.MCPClient, opts Self
 	// 不可达结论不入 TTL 缓存（oagentkit/mcpkit#44 同源）：一次瞬断被缓存
 	// 30s = 恢复不被感知、在线自检命中 down 陈旧结论。可达但存在工具级失败
 	// （ToolFailed）同样不入缓存（oagentkit/mcpkit#211）：一次瞬时工具故障
-	// 不得污染健康面整个 TTL 窗口，恢复须即时可见。目录（reachable 且无
-	// 工具级失败时）才享受 TTL 静态假设。
-	if opts.TTL > 0 && res.Reachable && !hasToolFailed(res) {
-		key := selfcheckCacheKey(opts)
+	// 不得污染健康面整个 TTL 窗口，恢复须即时可见。目录（reachable、无
+	// 工具级失败且声明面可序列化时）才享受 TTL 静态假设。
+	if key, cacheable := selfcheckCacheKey(opts); opts.TTL > 0 && res.Reachable && cacheable && !hasToolFailed(res) {
 		s.mu.Lock()
 		if s.cache == nil {
 			s.cache = map[string]selfcheckEntry{}
@@ -233,7 +233,12 @@ func hasToolFailed(res SelfcheckResult) bool {
 // selfcheckCacheKey TTL 缓存键：server 名 + 声明面指纹（Expected / ProbeTools /
 // ProbeArgs / Initialize——都会改变派生判定或连通结论）。json.Marshal 对
 // struct 字段序固定、map 键排序，指纹确定；键带 NUL 分隔防名与指纹拼接歧义。
-func selfcheckCacheKey(opts SelfcheckOptions) string {
+//
+// 第二返回值 cacheable=false 表示声明面无法序列化（ProbeArgs 含 func/chan 等，
+// oagentkit/mcpkit#208）：此时不产生可共享的键——此前退化键只保留
+// ProbeTools/Initialize 两个布尔、Expected 与 ProbeArgs 内容塌缩成常量，
+// 不同声明的调用方命中同一条缓存并带 Cached=true 背书。不可序列化即不缓存。
+func selfcheckCacheKey(opts SelfcheckOptions) (string, bool) {
 	fp, err := json.Marshal(struct {
 		Expected   Catalog
 		ProbeTools bool
@@ -241,12 +246,9 @@ func selfcheckCacheKey(opts SelfcheckOptions) string {
 		Initialize bool
 	}{opts.Expected, opts.ProbeTools, opts.ProbeArgs, opts.Initialize})
 	if err != nil {
-		// Expected/ProbeArgs 含不可序列化项时退化为稳定可读形态（仍区分
-		// ProbeTools/Initialize 两个布尔面）。
-		return opts.Server + "\x00<unserializable>" +
-			fmt.Sprint(opts.ProbeTools) + fmt.Sprint(opts.Initialize)
+		return "", false
 	}
-	return opts.Server + "\x00" + string(fp)
+	return opts.Server + "\x00" + string(fp), true
 }
 
 // probe 实拉目录 + 探活 + 逐工具核状态。
