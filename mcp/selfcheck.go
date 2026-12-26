@@ -27,7 +27,8 @@ type SelfcheckOptions struct {
 	// TTL 目录缓存有效期（建议显式传 DefaultSelfcheckTTL=30s）。<= 0 表示
 	// 不缓存（每次都实拉）——实现与本文档一致（oagentkit/mcpkit#45：此前
 	// 0 被重映射成默认 30s，巡检方按文档传 0 拿到 Cached=true 陈旧结论）。
-	// 不可达结论永不入缓存（恢复即时可见，oagentkit/mcpkit#44/#48）。
+	// 不可达结论永不入缓存（恢复即时可见，oagentkit/mcpkit#44/#48）；
+	// 可达但逐工具探针产出 ToolFailed 的结论同样不入缓存（oagentkit/mcpkit#211）。
 	//
 	// 为什么需要缓存：自检是「高频拉目录」的动作，而 MCP 侧的工具目录
 	// 在连接生命周期内视为静态（见 catalog.go）。没有 TTL 时，每次探活
@@ -194,9 +195,11 @@ func (s *Selfchecker) Check(ctx context.Context, cli client.MCPClient, opts Self
 	res := s.probe(ctx, cli, opts)
 	res.At = now()
 	// 不可达结论不入 TTL 缓存（oagentkit/mcpkit#44 同源）：一次瞬断被缓存
-	// 30s = 恢复不被感知、在线自检命中 down 陈旧结论。目录（reachable 时）
-	// 才享受 TTL 静态假设。
-	if opts.TTL > 0 && res.Reachable {
+	// 30s = 恢复不被感知、在线自检命中 down 陈旧结论。可达但存在工具级失败
+	// （ToolFailed）同样不入缓存（oagentkit/mcpkit#211）：一次瞬时工具故障
+	// 不得污染健康面整个 TTL 窗口，恢复须即时可见。目录（reachable 且无
+	// 工具级失败时）才享受 TTL 静态假设。
+	if opts.TTL > 0 && res.Reachable && !hasToolFailed(res) {
 		key := selfcheckCacheKey(opts)
 		s.mu.Lock()
 		if s.cache == nil {
@@ -214,6 +217,17 @@ func (s *Selfchecker) Check(ctx context.Context, cli client.MCPClient, opts Self
 		s.mu.Unlock()
 	}
 	return res
+}
+
+// hasToolFailed 结果里是否存在工具级失败（ToolFailed）——此类结论不入 TTL
+// 缓存（oagentkit/mcpkit#211），与不可达结论同一「失败不入缓存」纪律。
+func hasToolFailed(res SelfcheckResult) bool {
+	for _, tc := range res.Tools {
+		if tc.Status == ToolFailed {
+			return true
+		}
+	}
+	return false
 }
 
 // selfcheckCacheKey TTL 缓存键：server 名 + 声明面指纹（Expected / ProbeTools /
