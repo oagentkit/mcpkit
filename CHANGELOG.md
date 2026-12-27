@@ -2,6 +2,84 @@
 
 > 本文件由 `matrix-tools/scripts/gen_changelogs.py` 从 git 历史生成，按 tag 切段、取每段内的 conventional commit 渲染。
 
+## [v0.16.4] — 2026-12-27
+
+### 修复(mcp)：原始 tools/list 跟随 nextCursor 翻完全部页（#223）
+
+根因：fetchRawToolsList 只发一页 tools/list 且丢弃 nextCursor，分页型
+server 的工具面在连接生命周期内静默截断（Pool.Tools/AllowAll 丢工具、
+DisclosureGate 把目录内工具误判 terminal_denied、自检误报 ToolMissing）。
+修法：
+- fetchRawToolsList 循环跟随 nextCursor，每页按当时 cursor 重算 params
+  与 StandardHeaders，合并为 {"tools":[…]} raw 结果，逐条 schema 原文无损；
+- 重复游标（server 不前进）与超过 1000 页上限即报错 fail-closed，不静默截断；
+- typed 回退通道由 mcp-go Client.ListTools 自动翻页，无需改动（注释更新）。
+回归：mcp/issue223_test.go TestRawToolsListFollowsNextCursor_Issue223、
+TestPagedServerDownstreamRegressions_Issue223、
+TestFetchRawToolsListCursorPropagation_Issue223、
+TestFetchRawToolsListRejectsRepeatedCursor_Issue223、
+TestFetchRawToolsListPageCap_Issue223。
+
+### 修复(mcp)：UnwrapMCPText 提取内嵌资源块 resource.text（#224）
+
+envelopeTextOf 的解析结构只有 Type/Text，循环只认 type=text；type=resource
+且 resource.text 携带可读文本的块被「no text payload」占位吞掉（占位文案
+还与事实不符）。成功路径 UnwrapMCPText 与错误路径 observationFromPayload
+共用本单源，同形态同失。
+- mcp/unwrap.go：块结构补 Resource.Text；content 回落顺序为 text 块 →
+  resource.text 块 → structuredContent → 占位（text 优先保持既有优先级）
+- 回归测试：mcp/issue224_test.go（issue 复现 + image 后 resource + 优先级 +
+  无 text/blob 占位/回落 + 错误路径同源）
+
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/concurrency v0.55.3
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oekit/concurrency` | `v0.55.2` | `v0.55.3` |
+| `github.com/oekit/pkg` | `v0.92.0` | `v0.93.0` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG **条目**（版本段由发版的 `prewrite` 生成；本仓已有待发版段时，同 PR 会把它重刷到含本次提交——见 PR 正文「待发版段」一节）。
+无站点生成物（该仓不需要）
+
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/concurrency v0.55.2
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oekit/concurrency` | `v0.55.1` | `v0.55.2` |
+| `github.com/oekit/pkg` | `v0.91.0` | `v0.92.0` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG **条目**（版本段由发版的 `prewrite` 生成；本仓已有待发版段时，同 PR 会把它重刷到含本次提交——见 PR 正文「待发版段」一节）。
+无站点生成物（该仓不需要）
+
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/concurrency v0.55.1
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oekit/concurrency` | `v0.55.0` | `v0.55.1` |
+| `github.com/oekit/pkg` | `v0.90.0` | `v0.91.0` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG **条目**（版本段由发版的 `prewrite` 生成；本仓已有待发版段时，同 PR 会把它重刷到含本次提交——见 PR 正文「待发版段」一节）。
+无站点生成物（该仓不需要）
+
+
 ## [v0.16.3] — 2026-12-26
 
 ### 修复(mcp)：非法 JSON 工具入参本地归 KindInvalidArgs（oagentkit/mcpkit#213）
