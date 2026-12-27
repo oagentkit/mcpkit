@@ -78,10 +78,11 @@ type toolEntry struct {
 	hints        ToolHints
 }
 
-// listTools 线上列举一页（与 eino-ext 同不翻页——工具目录场景页大小足够）。
-// tr 非 nil（生产建连登记的 transport 句柄）走原始通道，schema 双无损；nil（测试
-// 注入 client 等）回落类型化通道，outputSchema 置空——类型化只是有限投影，
-// 宁缺勿假（消费方按「未声明」处理）。
+// listTools 线上列举**全量目录**（两条通道均按 nextCursor 翻完全部页，
+// mcpkit#223：分页型 server 此前只取第一页即静默截断）。tr 非 nil（生产建连
+// 登记的 transport 句柄）走原始通道，schema 双无损；nil（测试注入 client 等）
+// 回落类型化通道（mcp-go Client.ListTools 已跟随 nextCursor），outputSchema
+// 置空——类型化只是有限投影，宁缺勿假（消费方按「未声明」处理）。
 func listTools(ctx context.Context, cli client.MCPClient, tr transport.Interface, protoVersion string, timeout time.Duration) ([]toolEntry, error) {
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
