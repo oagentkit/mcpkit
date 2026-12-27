@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"slices"
 	"sync"
 	"time"
@@ -251,12 +252,27 @@ func selfcheckCacheKey(opts SelfcheckOptions) (string, bool) {
 	return opts.Server + "\x00" + string(fp), true
 }
 
+// isNilClient 报告自检 client 是否为 nil 或 typed-nil（接口非 nil、持有 nil
+// 指针）：只判 cli == nil 会放行 typed-nil，随后 cli.Ping/Initialize 在 nil
+// 接收者上 panic（判据与 oagentkit 各仓 isNilValue/isNilLogger 同形）。
+func isNilClient(c client.MCPClient) bool {
+	if c == nil {
+		return true
+	}
+	rv := reflect.ValueOf(c)
+	switch rv.Kind() {
+	case reflect.Pointer, reflect.Map, reflect.Slice, reflect.Interface, reflect.Func:
+		return rv.IsNil()
+	}
+	return false
+}
+
 // probe 实拉目录 + 探活 + 逐工具核状态。
 func (s *Selfchecker) probe(ctx context.Context, cli client.MCPClient, opts SelfcheckOptions) SelfcheckResult {
 	res := SelfcheckResult{Server: opts.Server, At: time.Now()}
 	res.Expected = opts.Expected
 
-	if cli == nil {
+	if isNilClient(cli) {
 		// 离线模式：无 client 可用，声明面工具标 unreachable——与在线不可达
 		// 路径（markAllUnknown）同语义，兑现「server 不可达 ≠ 工具缺失」的
 		// 不变量与 Check doc「只做声明面 vs 已有目录的核」（oagentkit/mcpkit#44）：
