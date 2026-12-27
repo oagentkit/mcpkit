@@ -76,14 +76,70 @@ func (s *sharedIDTransport) RequiresLegacyProtocol() bool {
 	return false
 }
 
-// fetchRawToolsList 原始 tools/list（单页，与类型化通道同不翻页——目录场景页大小足够）。
+// maxRawToolsListPages 原始 tools/list 翻页页数上限（防御失控/恶意 server：
+// 游标重复已有检测，页数上限兜住「每页都换新游标却永远翻不完」的形态）。
+const maxRawToolsListPages = 1000
+
+// rawToolsListPage tools/list 原始结果的翻页面（tools 保留每条原始 JSON，
+// 保真语义不变；nextCursor 驱动翻页）。
+type rawToolsListPage struct {
+	Tools      []json.RawMessage `json:"tools"`
+	NextCursor string            `json:"nextCursor,omitempty"`
+}
+
+// fetchRawToolsList 原始 tools/list（**跟随 nextCursor 翻完全部页**，汇成一个
+// {"tools":[…]} 的 raw 结果——mcpkit#223：此前只发一页且丢弃 nextCursor，
+// 分页型 server 的工具面在连接生命周期内静默截断，Pool.Tools/AllowAll 丢工具、
+// DisclosureGate 把真实存在的工具判 terminal_denied、自检误报 ToolMissing）。
+// 游标重复（server 不前进）或页数失控（> maxRawToolsListPages）即报错
+// fail-closed，不静默截断。每页的 wire 原文（inputSchema/outputSchema）原样保留。
+func fetchRawToolsList(ctx context.Context, tr transport.Interface, protoVersion string) (json.RawMessage, error) {
+	tools := make([]json.RawMessage, 0)
+	seen := map[string]struct{}{"": {}}
+	cursor := ""
+	for page := 0; ; page++ {
+		if page >= maxRawToolsListPages {
+			return nil, fmt.Errorf("mcp: 原始 tools/list 翻页超过上限 %d 页（server 游标失控？拒绝静默截断）", maxRawToolsListPages)
+		}
+		raw, err := fetchRawToolsListPage(ctx, tr, protoVersion, cursor)
+		if err != nil {
+			return nil, err
+		}
+		var p rawToolsListPage
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, fmt.Errorf("mcp: tools/list 原始解析失败: %w", err)
+		}
+		tools = append(tools, p.Tools...)
+		if p.NextCursor == "" {
+			break
+		}
+		if _, dup := seen[p.NextCursor]; dup {
+			return nil, fmt.Errorf("mcp: 原始 tools/list 翻页游标未前进（重复游标 %q），拒绝死循环", p.NextCursor)
+		}
+		seen[p.NextCursor] = struct{}{}
+		cursor = p.NextCursor
+	}
+	merged, err := json.Marshal(struct {
+		Tools []json.RawMessage `json:"tools"`
+	}{Tools: tools})
+	if err != nil {
+		return nil, fmt.Errorf("mcp: 原始 tools/list 合并序列化失败: %w", err)
+	}
+	return merged, nil
+}
+
+// fetchRawToolsListPage 原始 tools/list 单页。cursor 非空时带 cursor 参数。
 // protoVersion 为空/旧协议 = 裸请求；现代协议（2026-07-28 起）逐请求要求 _meta
 // protocolVersion 与 MCP-Protocol-Version 头双写且一致——与 client.do 的
 // applyRequestMeta/applyStandardHeaders 同口径（tools/list 无调用方 _meta，归因键不适用）。
+// 每页按当时的 cursor 重算 params/header（标准头覆盖 params 摘要）。
 // ID 为占位 0：生产路径 tr 恒为 sharedIDTransport（dial 单点包装），wire ID 由
 // 其单源改号；直构 transport 的白盒测试路径单线程串行调用，占位号无碰撞面。
-func fetchRawToolsList(ctx context.Context, tr transport.Interface, protoVersion string) (json.RawMessage, error) {
+func fetchRawToolsListPage(ctx context.Context, tr transport.Interface, protoVersion, cursor string) (json.RawMessage, error) {
 	params := map[string]any{}
+	if cursor != "" {
+		params["cursor"] = cursor
+	}
 	header := http.Header{}
 	if mcp.IsModernProtocol(protoVersion) {
 		params["_meta"] = map[string]any{
