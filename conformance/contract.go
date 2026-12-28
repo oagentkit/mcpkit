@@ -23,6 +23,12 @@ const (
 	CodeMethodNotFound = -32601
 	CodeInvalidParams  = -32602
 	CodeInternalError  = -32603
+
+	// MCP 2026-07-28 新协议保留码（oagentkit/mcpkit#235）：与 ClassifyRPCCode
+	// 的默认 protocol 分支同口径——同一 wire 事实不得因入口不同而分类矛盾。
+	CodeHeaderMismatch                  = -32020
+	CodeMissingRequiredClientCapability = -32021
+	CodeUnsupportedProtocolVersion      = -32022
 )
 
 // RawContent 信封里的内容块（wire 层协议中立形状）。
@@ -260,6 +266,35 @@ func checkProtocol(t *testing.T, c Contract) error {
 			variants: []string{
 				"parse error: bad json",
 				"tool not found while parsing",
+			},
+		},
+		// MCP 2026-07-28 新协议保留码（oagentkit/mcpkit#235）：协议层事实 → protocol，
+		// 逆文案（connection refused / tool not found）不得把分类带偏。
+		{
+			name:  "HeaderMismatch(-32020)",
+			shape: rpcShape(CodeHeaderMismatch),
+			want:  iface.KindProtocol,
+			variants: []string{
+				"header mismatch: mcp-protocol-version",
+				"connection refused while validating header",
+			},
+		},
+		{
+			name:  "MissingRequiredClientCapability(-32021)",
+			shape: rpcShape(CodeMissingRequiredClientCapability),
+			want:  iface.KindProtocol,
+			variants: []string{
+				"missing required client capability: elicitation",
+				"tool not found in capability registry",
+			},
+		},
+		{
+			name:  "UnsupportedProtocolVersion(-32022)",
+			shape: rpcShape(CodeUnsupportedProtocolVersion),
+			want:  iface.KindProtocol,
+			variants: []string{
+				"unsupported protocol version: 2026-07-28",
+				"invalid params carried by the version handshake",
 			},
 		},
 	}
