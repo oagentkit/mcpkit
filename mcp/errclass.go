@@ -33,10 +33,12 @@ const (
 //  1. 工具业务失败（isError:true）→ 按 payload 信号细分，判不出归 KindUnknown
 //     （oagentkit/mcpkit#144：此前兜底归 KindProtocol 且 Retryable——把确定性
 //     业务失败推给「修 server」处置面并触发盲重试，与协议错的真实语义错位）
-//  2. JSON-RPC 哨兵错误（mcp.ErrInvalidParams / ErrMethodNotFound …）——
-//     这是 mcp-go 把 JSON-RPC 错误码转成 Go error 的**官方路径**
-//     （JSONRPCErrorDetails.AsError），按哨兵判比按错误码判更可靠：
-//     它扛得住错误码被包进自定义 error 的情况。
+//  2. JSON-RPC 哨兵错误（mcp.ErrInvalidParams / ErrMethodNotFound …）与
+//     MCP 2026-07-28 新协议保留码的结构化错误（HeaderMismatchError /
+//     MissingRequiredClientCapabilityError / UnsupportedProtocolVersionError，
+//     oagentkit/mcpkit#235）——这是 mcp-go 把 JSON-RPC 错误码转成 Go error 的
+//     **官方路径**（JSONRPCErrorDetails.AsError），按类型/哨兵判比按错误码判更
+//     可靠：它扛得住错误码被包进自定义 error 的情况。
 //  3. 错误链里有 net.Error / os.ErrNotExist / syscall.ECONNREFUSED 等
 //     → KindUnreachable
 //  4. ctx 超时/取消 → KindUnreachable（连不上的一种）
@@ -60,6 +62,13 @@ func ClassifyError(err error) ErrorKind {
 		errors.Is(err, mcp.ErrInternalError),
 		errors.Is(err, mcp.ErrRequestInterrupted),
 		errors.Is(err, mcp.ErrResourceNotFound):
+		return KindProtocol
+	// MCP 2026-07-28 新协议保留码 -32020/-32021/-32022（oagentkit/mcpkit#235）：
+	// AsError 产出结构化类型而非哨兵——同一 wire 事实必须与 ClassifyRPCCode 的
+	// protocol 判定同口径（版本不匹配 → 修 server / 升级，不是「人工研判」）。
+	case mcp.IsHeaderMismatch(err),
+		mcp.IsMissingRequiredClientCapability(err),
+		mcp.IsUnsupportedProtocolVersion(err):
 		return KindProtocol
 	}
 	// 网络 / 进程层（stdlib 判据单源在 iface.ClassifyStdlibKind；本包只补
