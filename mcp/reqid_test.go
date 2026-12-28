@@ -89,7 +89,7 @@ var (
 // 全部互异（单源原子分配）、响应 ID 还原为各自调用方原值、无重号在途。
 func TestSharedIDTransportSingleSource(t *testing.T) {
 	inner := newRecordingTransport()
-	shared := &sharedIDTransport{Interface: inner}
+	shared := wrapSharedID(inner)
 
 	const n = 32
 	callerID := mcp.NewRequestId(7)
@@ -130,26 +130,36 @@ func TestSharedIDTransportSingleSource(t *testing.T) {
 	}
 }
 
-// TestSharedIDTransportForwardsOptionalInterfaces 可选能力面转发：包装不得吞掉
-// BidirectionalInterface（elicitation 带外通道）/HTTPConnection（版本头）/
-// legacy 判定——client.Start/applyNegotiatedVersion 都按类型断言落点。
+// TestSharedIDTransportForwardsOptionalInterfaces 可选能力面转发：inner 具备的
+// 能力面（BidirectionalInterface / HTTPConnection / legacy 判定）须动态暴露并
+// 转发——client.Start/applyNegotiatedVersion 都按类型断言落点；stdio 等非 HTTP
+// inner 不得被包装器冒充成 HTTPConnection（oagentkit/mcpkit#233）。
 func TestSharedIDTransportForwardsOptionalInterfaces(t *testing.T) {
 	inner := newRecordingTransport()
-	shared := &sharedIDTransport{Interface: inner}
+	shared := wrapSharedID(inner)
 
-	var bi transport.BidirectionalInterface = shared
+	bi, ok := shared.(transport.BidirectionalInterface)
+	if !ok {
+		t.Fatal("包装器应动态暴露 BidirectionalInterface（elicitation 带外通道）")
+	}
 	bi.SetRequestHandler(func(context.Context, transport.JSONRPCRequest) (*transport.JSONRPCResponse, error) {
 		return nil, nil
 	})
 	if inner.reqH == nil {
 		t.Fatal("SetRequestHandler 未转发到内层（elicitation 带外通道会断）")
 	}
-	var hc transport.HTTPConnection = shared
+	hc, ok := shared.(transport.HTTPConnection)
+	if !ok {
+		t.Fatal("inner 是 HTTPConnection 时包装器应动态暴露 HTTPConnection（版本头协商）")
+	}
 	hc.SetProtocolVersion("2026-07-28")
 	if len(inner.protos) != 1 || inner.protos[0] != "2026-07-28" {
 		t.Fatalf("SetProtocolVersion 未转发: %v", inner.protos)
 	}
-	var lr interface{ RequiresLegacyProtocol() bool } = shared
+	lr, ok := shared.(interface{ RequiresLegacyProtocol() bool })
+	if !ok {
+		t.Fatal("inner 支持 legacy 判定时包装器应动态暴露 RequiresLegacyProtocol")
+	}
 	if lr.RequiresLegacyProtocol() {
 		t.Fatal("legacy 判定转发异常")
 	}

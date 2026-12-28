@@ -12,10 +12,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/mark3labs/mcp-go/client/transport"
 	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/oekit/concurrency/async"
 )
 
 // sharedIDTransport 单源 request-ID 分配器（oagentkit/mcpkit#65）。
@@ -35,45 +38,291 @@ import (
 // client 的响应对账/追踪按它的 ID 走）。
 //
 // 稠密小整数从 1 起步（与 JSON 数字 float64 解析路径相容，无 2^53 失真面）。
+// 取消语义（oagentkit/mcpkit#233）：MCP 2026-07-28 §Cancellation 要求 stdio
+// 客户端发 notifications/cancelled 引用被取消请求的 ID（stdio 没有可关闭的
+// per-request 流）。mcp-go client 的取消钩子在 SendRequest 返回后触发，且按
+// transport 类型断言跳过 HTTPConnection；raw 目录通道更是直接调 SendRequest
+// 绕过 client。本包装器在 SendRequest 因 ctx 取消/超时返回时为非 HTTP 传输
+// 统一补发取消通知（引用改号后的 wire ID），并抑制 mcp-go 随后以调用方原始
+// ID 发出的重复通知；HTTP 传输的取消由关闭请求流承担，不发通知。
+//
+// 能力面（BidirectionalInterface / HTTPConnection / RequiresLegacyProtocol）
+// 按 inner 动态暴露（wrapSharedID，参照 mcp-go LoggingTransport）：stdio 不得
+// 冒充 HTTPConnection——否则 mcp-go cancelRequest 的类型断言恒命中，stdio
+// 上永不发 notifications/cancelled（oagentkit/mcpkit#233）。
 type sharedIDTransport struct {
 	transport.Interface
 	next atomic.Int64
+
+	// autoCancelled 自动补发过取消的调用方 request ID（key 为 RequestId.String()）
+	// → 记录时间。mcp-go typed 调用在 SendRequest 返回后还会经 client.cancelRequest
+	// 再发一次同请求的取消通知（requestId 是调用方原始 ID，未改号）；命中本表即
+	// 抑制转发，避免重复通知与未改号 ID 上 wire。条目按 TTL 清理（raw 通道没有
+	// follow-up，不会来消费），保证有界。
+	cancelMu      sync.Mutex
+	autoCancelled map[string]time.Time
 }
 
+const (
+	// sharedIDCancelTTL 自动取消标记的保留窗口（覆盖 mcp-go cancelRequest 的
+	// 5s 通知超时并留余量）；过期条目在下次插入时清理。
+	sharedIDCancelTTL = 30 * time.Second
+	// sharedIDCancelSendTimeout 取消通知发送预算（与 mcp-go cancelNotificationTimeout 同量级）。
+	sharedIDCancelSendTimeout = 5 * time.Second
+)
+
 // SendRequest 改号转发：wire ID 单源分配，响应 ID 还原为调用方原值。
+// ctx 取消/超时导致 inner 返回错误时，非 HTTP 传输补发 notifications/cancelled
+// （引用 wire ID；oagentkit/mcpkit#233）。
 func (s *sharedIDTransport) SendRequest(ctx context.Context, request transport.JSONRPCRequest) (*transport.JSONRPCResponse, error) {
 	callerID := request.ID
-	request.ID = mcp.NewRequestId(s.next.Add(1))
+	// ctx 在发送前已结束 ⇒ 请求未上 wire，无物可取消（对齐 mcp-go sendRequest：
+	// 已结束 ctx 的请求不发送，因此也不发取消通知）。
+	preCanceled := ctx.Err() != nil
+	wireID := mcp.NewRequestId(s.next.Add(1))
+	request.ID = wireID
 	resp, err := s.Interface.SendRequest(ctx, request)
 	if resp != nil {
 		resp.ID = callerID
 	}
+	// 非 HTTP 传输（stdio）取消须发 notifications/cancelled（MCP 2026-07-28
+	// §Cancellation）；HTTP 连接由关闭请求流承担取消，不发通知。
+	if _, isHTTP := s.Interface.(transport.HTTPConnection); !isHTTP &&
+		err != nil && ctx.Err() != nil && !preCanceled && isCancellableRequest(request) {
+		s.sendCancelled(ctx, callerID, wireID)
+	}
 	return resp, err
 }
 
-// SetRequestHandler 转发 BidirectionalInterface（elicitation 等带外请求通道——
-// 不转发则 client.Start 的类型断言落到包装器上失败，带外请求全部 METHOD_NOT_FOUND）。
-func (s *sharedIDTransport) SetRequestHandler(handler transport.RequestHandler) {
-	if bi, ok := s.Interface.(transport.BidirectionalInterface); ok {
-		bi.SetRequestHandler(handler)
+// SendNotification 转发通知。mcp-go 对已自动补发取消的调用会再发一条
+// notifications/cancelled（requestId 为调用方原始 ID，未改号）——命中自动取消
+// 标记即抑制，保证 server 只收到引用 wire ID 的那一条（oagentkit/mcpkit#233）。
+// 其余通知原样转发。
+func (s *sharedIDTransport) SendNotification(ctx context.Context, notification mcp.JSONRPCNotification) error {
+	if notification.Method == string(mcp.MethodNotificationCancelled) {
+		if rid, ok := notificationRequestID(notification); ok && s.consumeAutoCancelled(rid) {
+			return nil
+		}
+	}
+	return s.Interface.SendNotification(ctx, notification)
+}
+
+// sendCancelled 补发 notifications/cancelled（引用改号后的 wire ID）。调用方已
+// 拿到取消错误，通知是 best-effort：用 WithoutCancel+超时在 GoSafe 里发，不阻塞
+// 调用方（与 mcp-go cancelRequest「off the caller's path」同口径）。
+func (s *sharedIDTransport) sendCancelled(ctx context.Context, callerID, wireID mcp.RequestId) {
+	s.markAutoCancelled(callerID)
+	reason := ctx.Err().Error()
+	notification := mcp.JSONRPCNotification{
+		JSONRPC: mcp.JSONRPC_VERSION,
+		Notification: mcp.Notification{
+			Method: string(mcp.MethodNotificationCancelled),
+			Params: mcp.NotificationParams{
+				AdditionalFields: map[string]any{"requestId": wireID, "reason": reason},
+			},
+		},
+	}
+	baseCtx := context.WithoutCancel(ctx)
+	async.GoSafe(func() {
+		sendCtx, cancel := context.WithTimeout(baseCtx, sharedIDCancelSendTimeout)
+		defer cancel()
+		if err := s.Interface.SendNotification(sendCtx, notification); err != nil {
+			return // best-effort：调用方已拿到取消错误，无观测出口可回报
+		}
+	})
+}
+
+// markAutoCancelled 登记自动补发取消的调用方 ID（并清理过期条目）。
+func (s *sharedIDTransport) markAutoCancelled(callerID mcp.RequestId) {
+	key := callerID.String()
+	now := time.Now()
+	s.cancelMu.Lock()
+	if s.autoCancelled == nil {
+		s.autoCancelled = make(map[string]time.Time)
+	}
+	for k, ts := range s.autoCancelled {
+		if now.Sub(ts) > sharedIDCancelTTL {
+			delete(s.autoCancelled, k)
+		}
+	}
+	s.autoCancelled[key] = now
+	s.cancelMu.Unlock()
+}
+
+// consumeAutoCancelled 查询并消费自动取消标记（mcp-go 重复通知只抑制一次）。
+func (s *sharedIDTransport) consumeAutoCancelled(callerID mcp.RequestId) bool {
+	key := callerID.String()
+	s.cancelMu.Lock()
+	defer s.cancelMu.Unlock()
+	if _, ok := s.autoCancelled[key]; !ok {
+		return false
+	}
+	delete(s.autoCancelled, key)
+	return true
+}
+
+// notificationRequestID 取 notifications/cancelled params 里的 requestId（mcp-go
+// client 放的是 mcp.RequestId；也兼容常见 JSON 标量形态）。
+func notificationRequestID(notification mcp.JSONRPCNotification) (mcp.RequestId, bool) {
+	raw, ok := notification.Params.AdditionalFields["requestId"]
+	if !ok {
+		return mcp.RequestId{}, false
+	}
+	switch v := raw.(type) {
+	case mcp.RequestId:
+		return v, true
+	case *mcp.RequestId:
+		if v == nil {
+			return mcp.RequestId{}, false
+		}
+		return *v, true
+	default:
+		return mcp.NewRequestId(v), true
 	}
 }
 
-// SetProtocolVersion 转发 HTTPConnection（协商版本回写 transport——不转发则
-// 现代 HTTP 连接的逐请求版本头不生效）。
-func (s *sharedIDTransport) SetProtocolVersion(version string) {
-	if hc, ok := s.Interface.(transport.HTTPConnection); ok {
-		hc.SetProtocolVersion(version)
+// isCancellableRequest 是否应发 notifications/cancelled。对齐 mcp-go
+// client.cancelRequest 的排除面：握手请求（initialize / server/discover）不得
+// 取消；task-augmented 请求由 tasks/cancel 取消，不走 notifications/cancelled。
+func isCancellableRequest(request transport.JSONRPCRequest) bool {
+	if request.Method == string(mcp.MethodInitialize) || request.Method == string(mcp.MethodServerDiscover) {
+		return false
+	}
+	encoded, err := json.Marshal(request.Params)
+	if err != nil {
+		return true
+	}
+	var fields struct {
+		Task json.RawMessage "json:\"task\""
+	}
+	if err := json.Unmarshal(encoded, &fields); err != nil {
+		return true
+	}
+	return len(fields.Task) == 0 || string(fields.Task) == "null"
+}
+
+// wrapSharedID 按 inner 实际能力装配 sharedIDTransport 包装器（参照 mcp-go
+// LoggingTransport 的可选接口镜像）：只有 inner 实现的能力方法才出现在返回
+// 值上——stdio 包装器不得冒充 HTTPConnection（oagentkit/mcpkit#233）。
+func wrapSharedID(inner transport.Interface) transport.Interface {
+	base := &sharedIDTransport{Interface: inner}
+	bidir, isBidir := inner.(transport.BidirectionalInterface)
+	httpConn, isHTTP := inner.(transport.HTTPConnection)
+	legacy, isLegacy := inner.(interface{ RequiresLegacyProtocol() bool })
+
+	switch {
+	case isBidir && isHTTP && isLegacy:
+		return &sharedIDBidirHTTPLegacyTransport{
+			sharedIDBidirHTTPTransport: &sharedIDBidirHTTPTransport{
+				sharedIDBidirTransport: &sharedIDBidirTransport{sharedIDTransport: base, bidir: bidir},
+				http:                   httpConn,
+			},
+			legacy: legacy,
+		}
+	case isBidir && isHTTP:
+		return &sharedIDBidirHTTPTransport{
+			sharedIDBidirTransport: &sharedIDBidirTransport{sharedIDTransport: base, bidir: bidir},
+			http:                   httpConn,
+		}
+	case isBidir && isLegacy:
+		return &sharedIDBidirLegacyTransport{
+			sharedIDBidirTransport: &sharedIDBidirTransport{sharedIDTransport: base, bidir: bidir},
+			legacy:                 legacy,
+		}
+	case isBidir:
+		return &sharedIDBidirTransport{sharedIDTransport: base, bidir: bidir}
+	case isHTTP && isLegacy:
+		return &sharedIDHTTPLegacyTransport{
+			sharedIDHTTPTransport: &sharedIDHTTPTransport{sharedIDTransport: base, http: httpConn},
+			legacy:                legacy,
+		}
+	case isHTTP:
+		return &sharedIDHTTPTransport{sharedIDTransport: base, http: httpConn}
+	case isLegacy:
+		return &sharedIDLegacyTransport{sharedIDTransport: base, legacy: legacy}
+	default:
+		return base
 	}
 }
 
-// RequiresLegacyProtocol 转发 StreamableHTTP 的 legacy 判定（WithListeningEnabled
-// 场景要求 legacy 协议——client 协议协商按本方法分流，不转发会改变协商行为）。
-func (s *sharedIDTransport) RequiresLegacyProtocol() bool {
-	if lr, ok := s.Interface.(interface{ RequiresLegacyProtocol() bool }); ok {
-		return lr.RequiresLegacyProtocol()
-	}
-	return false
+// sharedIDBidirTransport 在 inner 支持 BidirectionalInterface 时暴露
+// SetRequestHandler（elicitation 等带外请求通道）。
+type sharedIDBidirTransport struct {
+	*sharedIDTransport
+	bidir transport.BidirectionalInterface
+}
+
+// SetRequestHandler 转发带外请求处理器注册。
+func (s *sharedIDBidirTransport) SetRequestHandler(handler transport.RequestHandler) {
+	s.bidir.SetRequestHandler(handler)
+}
+
+// sharedIDHTTPTransport 在 inner 是 HTTPConnection 时暴露 SetProtocolVersion
+// （现代 HTTP 连接的逐请求版本头）。
+type sharedIDHTTPTransport struct {
+	*sharedIDTransport
+	http transport.HTTPConnection
+}
+
+// SetProtocolVersion 转发协商版本回写。
+func (s *sharedIDHTTPTransport) SetProtocolVersion(version string) {
+	s.http.SetProtocolVersion(version)
+}
+
+// sharedIDLegacyTransport 在 inner 支持 legacy 判定时暴露 RequiresLegacyProtocol。
+type sharedIDLegacyTransport struct {
+	*sharedIDTransport
+	legacy interface{ RequiresLegacyProtocol() bool }
+}
+
+// RequiresLegacyProtocol 转发 legacy 判定。
+func (s *sharedIDLegacyTransport) RequiresLegacyProtocol() bool {
+	return s.legacy.RequiresLegacyProtocol()
+}
+
+// sharedIDBidirHTTPTransport 同时支持 BidirectionalInterface 与 HTTPConnection。
+type sharedIDBidirHTTPTransport struct {
+	*sharedIDBidirTransport
+	http transport.HTTPConnection
+}
+
+// SetProtocolVersion 转发协商版本回写。
+func (s *sharedIDBidirHTTPTransport) SetProtocolVersion(version string) {
+	s.http.SetProtocolVersion(version)
+}
+
+// sharedIDBidirLegacyTransport 同时支持 BidirectionalInterface 与 legacy 判定。
+type sharedIDBidirLegacyTransport struct {
+	*sharedIDBidirTransport
+	legacy interface{ RequiresLegacyProtocol() bool }
+}
+
+// RequiresLegacyProtocol 转发 legacy 判定。
+func (s *sharedIDBidirLegacyTransport) RequiresLegacyProtocol() bool {
+	return s.legacy.RequiresLegacyProtocol()
+}
+
+// sharedIDHTTPLegacyTransport 同时支持 HTTPConnection 与 legacy 判定。
+type sharedIDHTTPLegacyTransport struct {
+	*sharedIDHTTPTransport
+	legacy interface{ RequiresLegacyProtocol() bool }
+}
+
+// RequiresLegacyProtocol 转发 legacy 判定。
+func (s *sharedIDHTTPLegacyTransport) RequiresLegacyProtocol() bool {
+	return s.legacy.RequiresLegacyProtocol()
+}
+
+// sharedIDBidirHTTPLegacyTransport 同时支持 BidirectionalInterface、
+// HTTPConnection 与 legacy 判定（StreamableHTTP 的能力面全集）。
+type sharedIDBidirHTTPLegacyTransport struct {
+	*sharedIDBidirHTTPTransport
+	legacy interface{ RequiresLegacyProtocol() bool }
+}
+
+// RequiresLegacyProtocol 转发 legacy 判定。
+func (s *sharedIDBidirHTTPLegacyTransport) RequiresLegacyProtocol() bool {
+	return s.legacy.RequiresLegacyProtocol()
 }
 
 // maxRawToolsListPages 原始 tools/list 翻页页数上限（防御失控/恶意 server：

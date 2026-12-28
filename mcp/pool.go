@@ -954,8 +954,9 @@ func dialStdio(ctx context.Context, cfg ServerConfig, clientOpts ...client.Clien
 	}
 	// 单源 request-ID 包装（oagentkit/mcpkit#65）：typed client 与 raw 目录通道
 	// 共用本 transport，wire ID 必须同源分配——登记的句柄即包装器（catalogFor
-	// 的 raw 通道经它取号）。
-	shared := &sharedIDTransport{Interface: t}
+	// 的 raw 通道经它取号）。能力面按 inner 动态暴露（stdio 不冒充 HTTPConnection；
+	// oagentkit/mcpkit#233）。
+	shared := wrapSharedID(t)
 	return client.NewClient(shared, clientOpts...), shared, nil
 }
 
@@ -988,8 +989,9 @@ func (p *Pool) dialHTTP(ctx context.Context, cfg ServerConfig, clientOpts ...cli
 	if err != nil {
 		return nil, nil, fmt.Errorf("mcp: server %s http transport 构造失败: %w", cfg.Name, err)
 	}
-	// 单源 request-ID 包装（同 dialStdio）：typed/raw 双通道 wire ID 同源。
-	shared := &sharedIDTransport{Interface: tt}
+	// 单源 request-ID 包装（同 dialStdio）：typed/raw 双通道 wire ID 同源；
+	// HTTPConnection 能力面按 inner 动态暴露（版本头协商照常转发）。
+	shared := wrapSharedID(tt)
 	return client.NewClient(shared, clientOpts...), shared, nil
 }
 
