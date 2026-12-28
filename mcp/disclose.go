@@ -34,7 +34,13 @@ const (
 )
 
 // DisclosureGuidance 模型面文案模板（宿主可覆写；零值字段回落内置缺省）。
-// %s 占位：工具名（两个占位时依次为工具名、server 名）。
+//
+// 占位动词（按出现顺序取参：第一个吃工具名、后续依次吃 server 名）：
+//   - %q：strconv.Quote 引用插入（换行等控制字符转义为字面转义序列）——
+//     **插入远端可控值（工具名 / server 名）须走 %q**（oagentkit/mcpkit#234）；
+//   - %s：裸插值，仅用于宿主自有的可信字符串；渲染时仍对插入值做行归一
+//     （\r\n / \r / \n 折叠为字面 \n），远端工具名无法在模型面 guidance 中
+//     伪造额外指令行。
 type DisclosureGuidance struct {
 	// Retryable 目录内未披露的拒绝文案：要点名工具、声明已触发激活、
 	// 明示「原样重试必成、不要换工具」。
@@ -358,6 +364,11 @@ func (g *DisclosureGate) terminalGuidance(tool string) string {
 // 经过 fmt，杜绝 %!(EXTRA string=…)/%!s(MISSING) 伪影泄漏进模型面拒绝文案
 // （oagentkit/mcpkit#76：宿主模板无动词时 fmt.Sprintf 把多余实参追加成
 // 乱码，配置期零信号）。其他动词形态（%v/%d 等）不在契约内，字面输出。
+//
+// %s 与 %q 的转义边界（oagentkit/mcpkit#234）：%q 走 strconv.Quote（换行等
+// 控制字符自带转义）；%s 裸插值但插入值先做行归一（normalizeGuidanceArg）——
+// 工具名 / server 名来自远端 server 声明面，跨信任边界进入模型面文案前不得
+// 产生额外行（否则一个带换行的工具名就能在 guidance 里伪造指令行）。
 func renderGuidance(tpl, tool, server string) string {
 	var b strings.Builder
 	b.Grow(len(tpl) + 2*len(tool))
@@ -381,7 +392,7 @@ func renderGuidance(tpl, tool, server string) string {
 			if tpl[i+1] == 'q' {
 				b.WriteString(strconv.Quote(arg))
 			} else {
-				b.WriteString(arg)
+				b.WriteString(normalizeGuidanceArg(arg))
 			}
 			i++
 		default:
@@ -389,4 +400,16 @@ func renderGuidance(tpl, tool, server string) string {
 		}
 	}
 	return b.String()
+}
+
+// normalizeGuidanceArg 模型面文案 %s 插入值的行归一（oagentkit/mcpkit#234）：
+// \r\n / \r / \n 折叠为字面 \n（两字符），保持单行——插入值（工具名 / server
+// 名）来自远端 server 声明面，不得在宿主出具的拒绝文案中伪造额外指令行。
+// %q 档走 strconv.Quote 自带转义，不经本函数。
+func normalizeGuidanceArg(s string) string {
+	if !strings.ContainsAny(s, "\r\n") {
+		return s
+	}
+	// 先长后短：\r\n 必须整体折叠为一个字面 \n，否则会变成两个。
+	return strings.NewReplacer("\r\n", `\n`, "\r", `\n`, "\n", `\n`).Replace(s)
 }
