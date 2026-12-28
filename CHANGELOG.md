@@ -2,6 +2,54 @@
 
 > 本文件由 `matrix-tools/scripts/gen_changelogs.py` 从 git 历史生成，按 tag 切段、取每段内的 conventional commit 渲染。
 
+## [v0.16.6] — 2026-12-28
+
+### 修复(mcp)：stdio 取消语义补齐——包装器不再冒充 HTTPConnection，取消通知引用 wire ID（#233）
+
+sharedIDTransport 此前自行定义 SetProtocolVersion / RequiresLegacyProtocol 等
+能力方法，使 stdio 被 mcp-go 当成 HTTPConnection，client.cancelRequest 恒跳过
+notifications/cancelled；raw tools/list 通道直接调 tr.SendRequest 完全绕过取消
+钩子；改号后通知 requestId 仍是调用方原始 ID，server 不认。
+现改由 wrapSharedID 按 inner 实际能力动态暴露接口（stdio 不再实现
+HTTPConnection），非 HTTP 传输在 SendRequest 因 ctx 取消/超时返回时统一补发
+notifications/cancelled（引用改号后的 wire ID），并抑制 mcp-go 随后以原始 ID
+重发的重复通知；HTTP 传输行为不变（取消由关闭请求流承担）。
+
+### 修复(disclose)：DisclosureGuidance 的 %s 占位对插入值做行归一（#234）
+
+DisclosureGuidance 的 %s 占位此前把插入值原样写进模型面拒绝文案：
+远端 server 返回的带换行工具名可在 guidance 里伪造额外指令行（提示注入域）。
+现 %s 分支对插入值做行归一（\r\n / \r / \n 折叠为字面 \n，保持单行），
+%q 档保持 strconv.Quote 转义不变；DisclosureGuidance godoc 补占位动词说明
+（远端可控值须走 %q，%s 仅用于宿主自有可信字符串）。
+
+### 修复(errclass)：新协议保留码经出口 error 链归 protocol（#235）
+
+MCP 2026-07-28 新协议保留码 -32020/-32021/-32022 经
+JSONRPCErrorDetails.AsError 产出结构化错误类型
+（HeaderMismatchError / MissingRequiredClientCapabilityError /
+UnsupportedProtocolVersionError），此前不在 ClassifyError 哨兵清单内
+⇒ 出口 error 链全部落 KindUnknown，与 ClassifyRPCCode 对同一 wire
+事实的 protocol 判定互相矛盾。现补三个类型判定分支归 KindProtocol，
+并在 conformance 契约套件补对应钉子。
+
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/concurrency v0.55.5
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oekit/concurrency` | `v0.55.4` | `v0.55.5` |
+| `github.com/oekit/pkg` | `v0.93.2` | `v0.94.0` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG **条目**（版本段由发版的 `prewrite` 生成；本仓已有待发版段时，同 PR 会把它重刷到含本次提交——见 PR 正文「待发版段」一节）。
+无站点生成物（该仓不需要）
+
+
 ## [v0.16.5] — 2026-12-28
 
 ### 修复(mcp)：Selfchecker.Check 用 isNilClient 拦截 typed-nil client——与 nil 同口径走离线模式（#229）
