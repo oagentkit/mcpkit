@@ -2,6 +2,39 @@
 
 > 本文件由 `matrix-tools/scripts/gen_changelogs.py` 从 git 历史生成，按 tag 切段、取每段内的 conventional commit 渲染。
 
+## [v0.16.7] — 2026-12-30
+
+### 修复(mcp)：池关闭出口统一导出哨兵；panic 收编保 error 身份链
+
+- 新增包级导出哨兵 mcp.ErrPoolClosed（文本保持「mcp: 池已关闭」逐字不变）。
+  pool.go / catalog.go 六个池关闭拒绝出口统一返回该哨兵，按包契约用
+  errors.Is 可判定终态，不再现造同文本新实例。补测试钉住六个出口及
+  Tools / Tool 公共出口的 errors.Is 与同实例语义。
+- pool.go 工具装配 panic 收编从 %v pe.Value 改为 %w 包 *async.PanicError：
+  error 型 panic 经 PanicError.Unwrap 保留身份链（errors.Is/As 穿透到
+  Failed / Tool 出口），文案恢复 PanicError 的 %T 类型段。
+- disclose.go 激活器 panic 收编改走 pkg/errors.Recovered + %w 包装：
+  激活器 panic(err) 的身份与栈随 *PanicError 保留，等待者拿到的判决 Err
+  可 errors.Is/As 判到原始错误。
+Refs #242
+Refs #243
+
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/concurrency v0.55.6
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oekit/concurrency` | `v0.55.5` | `v0.55.6` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG **条目**（版本段由发版的 `prewrite` 生成；本仓已有待发版段时，同 PR 会把它重刷到含本次提交——见 PR 正文「待发版段」一节）。
+无站点生成物（该仓不需要）
+
+
 ## [v0.16.6] — 2026-12-28
 
 ### 修复(mcp)：stdio 取消语义补齐——包装器不再冒充 HTTPConnection，取消通知引用 wire ID（#233）
