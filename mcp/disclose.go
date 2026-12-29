@@ -16,6 +16,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+
+	pkgerrors "github.com/oekit/pkg/errors"
 )
 
 // DisclosureState 门禁三态（机器可辨；处置层按它分流，勿解析文案）。
@@ -298,8 +300,11 @@ func (g *DisclosureGate) Check(ctx context.Context, tool string) DisclosureVerdi
 // 可感知调用方取消。
 func (g *DisclosureGate) activateGuarded(ctx context.Context, tool string) (err error) {
 	defer func() {
-		if r := recover(); r != nil {
-			err = fmt.Errorf("mcp: 披露激活器 panic: %v", r)
+		// panic→error 走 org 单源收编（pkg/errors.Recovered）：error 型 panic 的
+		// 身份经 *PanicError.Unwrap 保留（errors.Is/As 可穿透到等待者），栈与
+		// %T 类型段随载体携带——%v 拍平会丢身份（oagentkit/mcpkit#243）。
+		if perr := pkgerrors.Recovered(recover()); perr != nil {
+			err = fmt.Errorf("mcp: 披露激活器 panic: %w", perr)
 		}
 	}()
 	return g.activate(ctx, tool)

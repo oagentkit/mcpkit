@@ -450,7 +450,10 @@ func (p *Pool) Tools(ctx context.Context, specs []ToolSpec) (ToolsResult, error)
 				}
 				var pe *async.PanicError
 				if errors.As(err, &pe) {
-					err = fmt.Errorf("mcp: server %q 工具装配 panic: %v", it.cfg.Name, pe.Value)
+					// %w 包载体（而非 %v pe.Value）：error 型 panic 经
+					// *PanicError.Unwrap 保留身份链，errors.Is/As 可穿透；文案同时
+					// 保留 PanicError 的 %T 类型段（oagentkit/mcpkit#243）。
+					err = fmt.Errorf("mcp: server %q 工具装配 panic: %w", it.cfg.Name, pe)
 					p.notifyError(it.cfg.Name, err)
 				}
 				failed[it.cfg.Name] = err
@@ -697,7 +700,7 @@ func (p *Pool) client(ctx context.Context, cfg ServerConfig) (client.MCPClient, 
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
-		return nil, errors.New("mcp: 池已关闭")
+		return nil, ErrPoolClosed
 	}
 	st := p.connLocked(cfg.Name)
 	p.mu.Unlock()
@@ -784,7 +787,7 @@ func (p *Pool) connForDial(name string) (*connState, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.closed {
-		return nil, errors.New("mcp: 池已关闭")
+		return nil, ErrPoolClosed
 	}
 	return p.connLocked(name), nil
 }
@@ -839,7 +842,7 @@ func (p *Pool) registerConn(name string, st *connState, cli client.MCPClient, tr
 	p.mu.Unlock()
 	if closed {
 		_ = cli.Close()
-		return nil, errors.New("mcp: 池已关闭")
+		return nil, ErrPoolClosed
 	}
 
 	st.mu.Lock()
@@ -867,7 +870,7 @@ func (p *Pool) registerConn(name string, st *connState, cli client.MCPClient, tr
 	p.mu.Unlock()
 	if closed {
 		p.evict(name, cli)
-		return nil, errors.New("mcp: 池已关闭")
+		return nil, ErrPoolClosed
 	}
 	return cli, nil
 }
@@ -1117,6 +1120,12 @@ func (p *Pool) CloseServer(ctx context.Context, name string) error {
 	}
 	return nil
 }
+
+// ErrPoolClosed 池已关闭（Close/Drain 收口后）的终态拒绝哨兵。
+// 收口后新取连/建连登记/目录列举/装配的六个拒绝出口统一返回本哨兵（或经 %w
+// 包裹）：调用方按包契约用 errors.Is(err, ErrPoolClosed) 判定终态（该重建池、
+// 不应重试），而不是靠文案匹配。文本保持「mcp: 池已关闭」兼容既有文案匹配方。
+var ErrPoolClosed = errors.New("mcp: 池已关闭")
 
 // ErrDrainIncomplete Drain 的排空窗口（ctx）期满仍有在飞调用——已带硬断返回，
 // 这笔调用会收到传输层错误。errors.Is 判定；不计入连接关闭错误（那是
