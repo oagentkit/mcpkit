@@ -366,7 +366,7 @@ var (
 func (p *Pool) catalogFor(ctx context.Context, cfg ServerConfig, cli client.MCPClient) ([]toolEntry, error) {
 	st := p.connLockedOrNil(cfg.Name)
 	if st == nil {
-		return nil, fmt.Errorf("mcp: 池已关闭")
+		return nil, ErrPoolClosed
 	}
 	st.mu.Lock()
 	if st.catalog != nil {
@@ -394,7 +394,7 @@ func (p *Pool) catalogFor(ctx context.Context, cfg ServerConfig, cli client.MCPC
 	closed := p.closed
 	p.mu.Unlock()
 	if closed {
-		return nil, fmt.Errorf("mcp: 池已关闭")
+		return nil, ErrPoolClosed
 	}
 	st.mu.Lock()
 	switch {
