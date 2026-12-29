@@ -8,7 +8,7 @@ require (
 	github.com/cloudwego/eino v0.9.24
 	github.com/eino-contrib/jsonschema v1.0.3
 	github.com/mark3labs/mcp-go v1.10.0
-	github.com/oekit/concurrency v0.55.5
+	github.com/oekit/concurrency v0.55.6
 	github.com/oekit/pkg v0.94.0
 )
 
