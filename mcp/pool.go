@@ -26,6 +26,7 @@ import (
 	"github.com/oekit/concurrency/async"
 	"github.com/oekit/concurrency/fanout"
 	"os/exec"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -966,6 +967,21 @@ func dialStdio(ctx context.Context, cfg ServerConfig, clientOpts ...client.Clien
 	return client.NewClient(shared, clientOpts...), shared, nil
 }
 
+// isNilTokenStore 报告 OAuth TokenStore 是否为 nil 或 typed-nil（接口非 nil、
+// 持有 nil 指针）：只判 == nil 会放行 typed-nil，随后 transport 取 token 时
+// 在 nil 接收者上解引用 panic。
+func isNilTokenStore(s client.TokenStore) bool {
+	if s == nil {
+		return true
+	}
+	rv := reflect.ValueOf(s)
+	switch rv.Kind() {
+	case reflect.Pointer, reflect.Map, reflect.Slice, reflect.Interface, reflect.Func:
+		return rv.IsNil()
+	}
+	return false
+}
+
 // dialHTTP streamable http 传输建连（可挂 OAuth）。
 func (p *Pool) dialHTTP(ctx context.Context, cfg ServerConfig, clientOpts ...client.ClientOption) (client.MCPClient, transport.Interface, error) {
 	cfg = p.expandServerEnv(cfg) // ${VAR} dial 期展开（见 expandServerEnv）
@@ -976,8 +992,8 @@ func (p *Pool) dialHTTP(ctx context.Context, cfg ServerConfig, clientOpts ...cli
 		transport.WithHTTPTimeout(cfg.requestTimeoutOr(DefaultRequestTimeout)),
 	}
 	if cfg.OAuth != nil {
-		if cfg.OAuth.TokenStore == nil {
-			return nil, nil, fmt.Errorf("mcp: server %s OAuth 配置缺 TokenStore（缺省内存 store 会在重连后丢授权态）", cfg.Name)
+		if isNilTokenStore(cfg.OAuth.TokenStore) {
+			return nil, nil, fmt.Errorf("mcp: server %s OAuth 配置缺 TokenStore（nil/typed-nil；缺省内存 store 会在重连后丢授权态）", cfg.Name)
 		}
 		// OAuth 客户端（批次五十六 C）：静态 headers 保留（可与 Bearer 共存——
 		// 代理网关类附加头），token 注入由 transport 内 oauthHandler 承担（PKCE 恒开）。
