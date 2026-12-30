@@ -36,7 +36,8 @@ const (
 //  2. JSON-RPC 哨兵错误（mcp.ErrInvalidParams / ErrMethodNotFound …）与
 //     MCP 2026-07-28 新协议保留码的结构化错误（HeaderMismatchError /
 //     MissingRequiredClientCapabilityError / UnsupportedProtocolVersionError，
-//     oagentkit/mcpkit#235）——这是 mcp-go 把 JSON-RPC 错误码转成 Go error 的
+//     oagentkit/mcpkit#235；URLElicitationRequiredError -32042，
+//     oagentkit/mcpkit#248）——这是 mcp-go 把 JSON-RPC 错误码转成 Go error 的
 //     **官方路径**（JSONRPCErrorDetails.AsError），按类型/哨兵判比按错误码判更
 //     可靠：它扛得住错误码被包进自定义 error 的情况。
 //  3. 错误链里有 net.Error / os.ErrNotExist / syscall.ECONNREFUSED 等
@@ -69,6 +70,12 @@ func ClassifyError(err error) ErrorKind {
 	case mcp.IsHeaderMismatch(err),
 		mcp.IsMissingRequiredClientCapability(err),
 		mcp.IsUnsupportedProtocolVersion(err):
+		return KindProtocol
+	// MCP 保留码 -32042（URL_ELICITATION_REQUIRED，oagentkit/mcpkit#248）：AsError
+	// 产出结构化值类型 URLElicitationRequiredError（其 Is 方法按值类型匹配）——
+	// 与 ClassifyRPCCode 对同一码的 protocol 判定同口径，消除双入口矛盾。
+	// 「需先完成 URL elicitation 再重试」的独立处置语义留给 iface 后续单独立项。
+	case errors.Is(err, mcp.URLElicitationRequiredError{}):
 		return KindProtocol
 	}
 	// 网络 / 进程层（stdlib 判据单源在 iface.ClassifyStdlibKind；本包只补

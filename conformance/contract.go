@@ -29,6 +29,10 @@ const (
 	CodeHeaderMismatch                  = -32020
 	CodeMissingRequiredClientCapability = -32021
 	CodeUnsupportedProtocolVersion      = -32022
+
+	// CodeURLElicitationRequired MCP 规范定义码 -32042（URL_ELICITATION_REQUIRED，
+	// oagentkit/mcpkit#248）：与 #235 三码同在保留区段、同归 protocol。
+	CodeURLElicitationRequired = -32042
 )
 
 // RawContent 信封里的内容块（wire 层协议中立形状）。
@@ -295,6 +299,17 @@ func checkProtocol(t *testing.T, c Contract) error {
 			variants: []string{
 				"unsupported protocol version: 2026-07-28",
 				"invalid params carried by the version handshake",
+			},
+		},
+		// MCP 规范定义码 -32042（URL_ELICITATION_REQUIRED，oagentkit/mcpkit#248）：
+		// 协议层事实 → protocol，逆文案不得把分类带偏。
+		{
+			name:  "URLElicitationRequired(-32042)",
+			shape: rpcShape(CodeURLElicitationRequired),
+			want:  iface.KindProtocol,
+			variants: []string{
+				"url elicitation required: 1 elicitation(s) needed",
+				"connection refused while awaiting url elicitation",
 			},
 		},
 	}
