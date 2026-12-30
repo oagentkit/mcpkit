@@ -61,6 +61,12 @@ type sharedIDTransport struct {
 	// follow-up，不会来消费），保证有界。
 	cancelMu      sync.Mutex
 	autoCancelled map[string]time.Time
+	// pendingCancels 在飞的取消通知发送（chan 在发送 goroutine 完成时关闭）：
+	// Close 先 drain 再关底层传输（oagentkit/mcpkit#247）——此前取消通知经
+	// GoSafe 异步发送，与 Pool.catalogFor 列举预算到期时的同步 evict（Close
+	// 关闭 stdin/终止子进程）无 happens-before，通知总输给连接拆除。与
+	// autoCancelled 同受 cancelMu 保护。
+	pendingCancels map[chan struct{}]struct{}
 }
 
 const (
@@ -69,6 +75,9 @@ const (
 	sharedIDCancelTTL = 30 * time.Second
 	// sharedIDCancelSendTimeout 取消通知发送预算（与 mcp-go cancelNotificationTimeout 同量级）。
 	sharedIDCancelSendTimeout = 5 * time.Second
+	// sharedIDCancelDrainTimeout Close 前等待在飞取消通知发送完成的预算
+	//（短预算：通知是 best-effort，不应把连接拆除无限期拖住；oagentkit/mcpkit#247）。
+	sharedIDCancelDrainTimeout = 500 * time.Millisecond
 )
 
 // SendRequest 改号转发：wire ID 单源分配，响应 ID 还原为调用方原值。
@@ -123,13 +132,67 @@ func (s *sharedIDTransport) sendCancelled(ctx context.Context, callerID, wireID 
 		},
 	}
 	baseCtx := context.WithoutCancel(ctx)
+	done := make(chan struct{})
+	s.trackPendingCancel(done)
 	async.GoSafe(func() {
+		defer s.finishPendingCancel(done)
 		sendCtx, cancel := context.WithTimeout(baseCtx, sharedIDCancelSendTimeout)
 		defer cancel()
 		if err := s.Interface.SendNotification(sendCtx, notification); err != nil {
 			return // best-effort：调用方已拿到取消错误，无观测出口可回报
 		}
 	})
+}
+
+// trackPendingCancel 登记一次在飞取消通知发送（Close 据此 drain）。
+func (s *sharedIDTransport) trackPendingCancel(done chan struct{}) {
+	s.cancelMu.Lock()
+	if s.pendingCancels == nil {
+		s.pendingCancels = make(map[chan struct{}]struct{})
+	}
+	s.pendingCancels[done] = struct{}{}
+	s.cancelMu.Unlock()
+}
+
+// finishPendingCancel 注销在飞取消发送并唤醒 drain 等待者。
+func (s *sharedIDTransport) finishPendingCancel(done chan struct{}) {
+	s.cancelMu.Lock()
+	delete(s.pendingCancels, done)
+	s.cancelMu.Unlock()
+	close(done)
+}
+
+// Close 先 drain 在飞的取消通知发送（短预算），再关闭底层传输
+// （oagentkit/mcpkit#247）。覆盖内嵌 transport.Interface 的 Close：连接拆除
+// （Pool evict / 闲置回收 / Pool.Close）此前与异步取消通知无 happens-before，
+// 规范 MUST 的 notifications/cancelled 被同步 Close 吞掉；drain 让通知写完
+// 再关 stdin。
+func (s *sharedIDTransport) Close() error {
+	s.drainPendingCancels(sharedIDCancelDrainTimeout)
+	return s.Interface.Close()
+}
+
+// drainPendingCancels 等待快照的在飞取消发送完成，总等待上限 timeout。
+func (s *sharedIDTransport) drainPendingCancels(timeout time.Duration) {
+	s.cancelMu.Lock()
+	if len(s.pendingCancels) == 0 {
+		s.cancelMu.Unlock()
+		return
+	}
+	pending := make([]chan struct{}, 0, len(s.pendingCancels))
+	for done := range s.pendingCancels {
+		pending = append(pending, done)
+	}
+	s.cancelMu.Unlock()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for _, done := range pending {
+		select {
+		case <-done:
+		case <-timer.C:
+			return
+		}
+	}
 }
 
 // markAutoCancelled 登记自动补发取消的调用方 ID（并清理过期条目）。

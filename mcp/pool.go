@@ -62,9 +62,12 @@ type ServerConfig struct {
 	URL string
 	// Headers HTTP 请求头（如 Bearer 鉴权）。
 	Headers map[string]string
-	// Timeout 连接 + Initialize 超时（默认 30s）。仅作用于建连期（dial +
-	// Initialize 的 ctx 预算），不约束后续请求——HTTP 传输的每请求兜底见
-	// RequestTimeout。
+	// Timeout 连接 + Initialize 超时（默认 30s）。作用于建连期（dial +
+	// Initialize 的 ctx 预算），**同时兼作目录列举（tools/list）预算**
+	//（catalogFor 以 cfg.timeoutOr(DefaultTimeout) 作为 listTools 的 ctx 超时，
+	// 预算到期即摘除连接重建；oagentkit/mcpkit#247）。不约束后续 tools/call
+	// 等请求——HTTP 传输的每请求兜底见 RequestTimeout，stdio 调用兜底见
+	// CallTimeout。
 	Timeout time.Duration
 	// RequestTimeout HTTP 传输的单请求兜底上限（默认 10 分钟）。mcp-go 的
 	// WithHTTPTimeout 直接设 httpClient.Timeout、作用于该连接的每一次请求
