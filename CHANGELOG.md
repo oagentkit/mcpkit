@@ -2,6 +2,73 @@
 
 > 本文件由 `matrix-tools/scripts/gen_changelogs.py` 从 git 历史生成，按 tag 切段、取每段内的 conventional commit 渲染。
 
+## [v0.16.8] — 2026-12-30
+
+### 修复(mcp)：列举预算到期先 drain 取消通知再关闭传输
+
+Refs #247
+- rawlist.go：sharedIDTransport 登记在飞 notifications/cancelled 发送，覆盖
+  Close 先短预算（500ms）drain 再关底层传输——此前异步 best-effort 发送与
+  catalogFor 预算到期分支的同步 evict 竞态，stdio server 收不到规范 MUST 的取消通知。
+- pool.go：ServerConfig.Timeout godoc 补明同时兼作目录列举（tools/list）预算。
+- mcp/issue247_test.go：走 Pool.Tools 全链路的预算超时回归用例（3 轮，旧实现全红）。
+
+### 修复(mcp)：ClassifyError 补 -32042 URLElicitationRequiredError 归 protocol
+
+Refs #248
+- errclass.go：ClassifyError 增 URLElicitationRequiredError 分支（errors.Is 值类型匹配，
+  锚 mcp-go 官方 AsError 转换路径），与 ClassifyRPCCode(-32042) 的 protocol 判定同口径，
+  消除出口 error 链落 KindUnknown 的双入口矛盾。
+- conformance/contract.go：新增 CodeURLElicitationRequired(-32042) 常量与 protocol 契约钉子。
+- mcp/issue248_test.go：回归用例覆盖无 data 与携带 elicitations 两形态（旧实现 FAIL）。
+
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/pkg v0.94.3
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oekit/pkg` | `v0.94.2` | `v0.94.3` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG **条目**（版本段由发版的 `prewrite` 生成；本仓已有待发版段时，同 PR 会把它重刷到含本次提交——见 PR 正文「待发版段」一节）。
+无站点生成物（该仓不需要）
+
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/pkg v0.94.2
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oekit/pkg` | `v0.94.1` | `v0.94.2` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG **条目**（版本段由发版的 `prewrite` 生成；本仓已有待发版段时，同 PR 会把它重刷到含本次提交——见 PR 正文「待发版段」一节）。
+无站点生成物（该仓不需要）
+
+- 杂务(deps)：依赖地板追到最新——github.com/oekit/concurrency v0.55.7
+
+| 依赖 | 现地板 | 抬到 |
+|---|---|---|
+| `github.com/oekit/concurrency` | `v0.55.6` | `v0.55.7` |
+| `github.com/oekit/pkg` | `v0.94.0` | `v0.94.1` |
+## 为什么
+矩阵的**发版时刻地板时效**门禁（`verify_tag_floor --ref HEAD`）要求：各仓 HEAD
+（= 下次发版会发出去的内容）的依赖地板，相对那一刻的依赖最新版本，不能已落后。
+oekit 基座与矩阵模块都在高频发版 ⇒ 地板是**跑步机**，落后一格就会判红。
+## 兼容性实测
+本工具在提交前跑完 `go build` / `go vet` / `go test -race -count=1 ./...`（全绿才提交）
+与 `go mod tidy -diff`（无漂移）⇒ 改动**只影响依赖版本**，零行为差异。
+只改 `go.mod` / `go.sum` ⇒ 不需要 CHANGELOG **条目**（版本段由发版的 `prewrite` 生成；本仓已有待发版段时，同 PR 会把它重刷到含本次提交——见 PR 正文「待发版段」一节）。
+无站点生成物（该仓不需要）
+
+
 ## [v0.16.7] — 2026-12-30
 
 ### 修复(mcp)：池关闭出口统一导出哨兵；panic 收编保 error 身份链
