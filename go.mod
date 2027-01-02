@@ -9,7 +9,7 @@ require (
 	github.com/eino-contrib/jsonschema v1.0.3
 	github.com/mark3labs/mcp-go v1.10.0
 	github.com/oekit/concurrency v0.55.9
-	github.com/oekit/pkg v0.95.0
+	github.com/oekit/pkg v0.95.1
 )
 
 require (
